@@ -8,7 +8,7 @@ const server = http.createServer((req, res) => {
 });
 
 const wss = new WebSocket.Server({ server });
-const rooms = new Map();
+const rooms = new Map(); // code -> Map(playerId -> { ws, id, name, look, state })
 
 function makeCode() {
   const digits = Math.random() < 0.5 ? 4 : 5;
@@ -17,25 +17,36 @@ function makeCode() {
   return String(Math.floor(min + Math.random() * span));
 }
 
+function broadcast(roomCode, payload, excludeId = null) {
+  const room = rooms.get(roomCode);
+  if (!room) return;
+  const raw = JSON.stringify(payload);
+  for (const [pid, p] of room.entries()) {
+    if (pid !== excludeId && p.ws.readyState === WebSocket.OPEN) {
+      p.ws.send(raw);
+    }
+  }
+}
+
+function leaveRoom(ws, playerId, currentRoom) {
+  if (!currentRoom || !rooms.has(currentRoom)) return;
+  const room = rooms.get(currentRoom);
+  room.delete(playerId);
+  broadcast(currentRoom, { type: "player_left", id: playerId });
+  if (room.size === 0) rooms.delete(currentRoom);
+}
+
 wss.on("connection", (ws) => {
   let currentRoom = null;
-  const playerId = Math.random().toString(36).slice(2, 8);
+  const playerId = "p_" + Math.random().toString(36).slice(2, 8);
 
   ws.on("message", (raw) => {
     let msg;
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
 
     if (msg.type === "check_room") {
       const code = String(msg.code || "").replace(/\D/g, "").slice(0, 5);
-      ws.send(JSON.stringify({
-        type: "check_result",
-        room: code,
-        exists: rooms.has(code)
-      }));
+      ws.send(JSON.stringify({ type: "check_result", room: code, exists: rooms.has(code) }));
       return;
     }
 
@@ -45,15 +56,13 @@ wss.on("connection", (ws) => {
 
       if (mode === "create") {
         if (!code || code.length < 4 || rooms.has(code)) {
-          do {
-            code = makeCode();
-          } while (rooms.has(code));
+          do { code = makeCode(); } while (rooms.has(code));
         }
-        if (!rooms.has(code)) rooms.set(code, new Set());
+        if (!rooms.has(code)) rooms.set(code, new Map());
       } else if (mode === "random") {
         const existing = [...rooms.keys()];
         code = existing.length ? existing[0] : makeCode();
-        if (!rooms.has(code)) rooms.set(code, new Set());
+        if (!rooms.has(code)) rooms.set(code, new Map());
       } else {
         if (!code || !rooms.has(code)) {
           ws.send(JSON.stringify({ type: "error", message: "الرمز غير موجود على السيرفر" }));
@@ -61,32 +70,65 @@ wss.on("connection", (ws) => {
         }
       }
 
-      if (currentRoom && rooms.has(currentRoom)) {
-        rooms.get(currentRoom).delete(ws);
-        if (rooms.get(currentRoom).size === 0) rooms.delete(currentRoom);
+      if (currentRoom) leaveRoom(ws, playerId, currentRoom);
+      currentRoom = code;
+      const room = rooms.get(code);
+
+      const playerRecord = {
+        ws,
+        id: playerId,
+        name: String(msg.name || "لاعب MO7").slice(0, 16),
+        look: msg.look || null,
+        state: { x: 0, y: 0, z: 14, yaw: 0, walk: 0, hp: 150, shield: 50 }
+      };
+      room.set(playerId, playerRecord);
+
+      const existingPlayers = [];
+      for (const [pid, p] of room.entries()) {
+        if (pid !== playerId) {
+          existingPlayers.push({ id: pid, name: p.name, look: p.look, state: p.state });
+        }
       }
 
-      currentRoom = code;
-      rooms.get(code).add(ws);
-      ws.send(JSON.stringify({ type: "joined", room: code, id: playerId }));
+      ws.send(JSON.stringify({
+        type: "joined",
+        room: code,
+        id: playerId,
+        players: existingPlayers
+      }));
+
+      broadcast(code, {
+        type: "player_joined",
+        player: { id: playerId, name: playerRecord.name, look: playerRecord.look, state: playerRecord.state }
+      }, playerId);
       return;
     }
 
-    if (currentRoom && rooms.has(currentRoom)) {
-      for (const client of rooms.get(currentRoom)) {
-        if (client !== ws && client.readyState === WebSocket.OPEN) {
-          client.send(JSON.stringify({ ...msg, from: playerId }));
-        }
-      }
+    if (!currentRoom || !rooms.has(currentRoom)) return;
+    const room = rooms.get(currentRoom);
+    const me = room.get(playerId);
+    if (!me) return;
+
+    if (msg.type === "state") {
+      me.state = {
+        x: Number(msg.x) || 0,
+        y: Number(msg.y) || 0,
+        z: Number(msg.z) || 0,
+        yaw: Number(msg.yaw) || 0,
+        walk: Number(msg.walk) || 0,
+        hp: Number(msg.hp) || 150,
+        shield: Number(msg.shield) || 0
+      };
+      broadcast(currentRoom, { type: "state", id: playerId, ...me.state }, playerId);
+      return;
+    }
+
+    if (msg.type === "mp_shoot" || msg.type === "mp_hit" || msg.type === "mp_ko") {
+      broadcast(currentRoom, { ...msg, from: playerId }, playerId);
     }
   });
 
-  ws.on("close", () => {
-    if (currentRoom && rooms.has(currentRoom)) {
-      rooms.get(currentRoom).delete(ws);
-      if (rooms.get(currentRoom).size === 0) rooms.delete(currentRoom);
-    }
-  });
+  ws.on("close", () => leaveRoom(ws, playerId, currentRoom));
 });
 
 server.listen(PORT, () => console.log("MO7 server on", PORT));
