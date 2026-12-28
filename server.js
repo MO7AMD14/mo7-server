@@ -2,6 +2,9 @@ const http = require("http");
 const WebSocket = require("ws");
 
 const PORT = process.env.PORT || 8080;
+const MAX_HP = 150;
+const START_SHIELD = 50;
+
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("MO7 Server OK");
@@ -28,7 +31,7 @@ function broadcast(roomCode, payload, excludeId = null) {
   }
 }
 
-function leaveRoom(ws, playerId, currentRoom) {
+function leaveRoom(playerId, currentRoom) {
   if (!currentRoom || !rooms.has(currentRoom)) return;
   const room = rooms.get(currentRoom);
   room.delete(playerId);
@@ -42,11 +45,19 @@ wss.on("connection", (ws) => {
 
   ws.on("message", (raw) => {
     let msg;
-    try { msg = JSON.parse(raw.toString()); } catch { return; }
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
 
     if (msg.type === "check_room") {
       const code = String(msg.code || "").replace(/\D/g, "").slice(0, 5);
-      ws.send(JSON.stringify({ type: "check_result", room: code, exists: rooms.has(code) }));
+      ws.send(JSON.stringify({
+        type: "check_result",
+        room: code,
+        exists: rooms.has(code)
+      }));
       return;
     }
 
@@ -56,7 +67,9 @@ wss.on("connection", (ws) => {
 
       if (mode === "create") {
         if (!code || code.length < 4 || rooms.has(code)) {
-          do { code = makeCode(); } while (rooms.has(code));
+          do {
+            code = makeCode();
+          } while (rooms.has(code));
         }
         if (!rooms.has(code)) rooms.set(code, new Map());
       } else if (mode === "random") {
@@ -70,7 +83,7 @@ wss.on("connection", (ws) => {
         }
       }
 
-      if (currentRoom) leaveRoom(ws, playerId, currentRoom);
+      if (currentRoom) leaveRoom(playerId, currentRoom);
       currentRoom = code;
       const room = rooms.get(code);
 
@@ -79,7 +92,7 @@ wss.on("connection", (ws) => {
         id: playerId,
         name: String(msg.name || "لاعب MO7").slice(0, 16),
         look: msg.look || null,
-        state: { x: 0, y: 0, z: 14, yaw: 0, walk: 0, hp: 150, shield: 50 }
+        state: { x: 0, y: 0, z: 14, yaw: 0, walk: 0, hp: MAX_HP, shield: START_SHIELD }
       };
       room.set(playerId, playerRecord);
 
@@ -116,19 +129,58 @@ wss.on("connection", (ws) => {
         z: Number(msg.z) || 0,
         yaw: Number(msg.yaw) || 0,
         walk: Number(msg.walk) || 0,
-        hp: Number(msg.hp) || 150,
-        shield: Number(msg.shield) || 0
+        hp: Math.max(0, Math.min(MAX_HP, Number(msg.hp) ?? me.state.hp)),
+        shield: Math.max(0, Math.min(100, Number(msg.shield) ?? me.state.shield))
       };
       broadcast(currentRoom, { type: "state", id: playerId, ...me.state }, playerId);
       return;
     }
 
-    if (msg.type === "mp_shoot" || msg.type === "mp_hit" || msg.type === "mp_ko") {
+    if (msg.type === "mp_shoot") {
+      broadcast(currentRoom, { ...msg, from: playerId }, playerId);
+      return;
+    }
+
+    if (msg.type === "mp_hit") {
+      const target = room.get(msg.targetId);
+      if (!target) return;
+
+      let dmg = Math.max(1, Number(msg.dmg) || 15);
+      if (target.state.shield > 0) {
+        const absorbed = Math.min(target.state.shield, dmg);
+        target.state.shield -= absorbed;
+        dmg -= absorbed;
+      }
+      target.state.hp = Math.max(0, (target.state.hp ?? MAX_HP) - dmg);
+
+      broadcast(currentRoom, {
+        type: "mp_hit",
+        from: playerId,
+        targetId: msg.targetId,
+        dmg: Number(msg.dmg) || 15,
+        hp: target.state.hp,
+        shield: target.state.shield
+      });
+
+      if (target.state.hp <= 0) {
+        target.state.hp = MAX_HP;
+        target.state.shield = START_SHIELD;
+        broadcast(currentRoom, {
+          type: "mp_ko",
+          from: playerId,
+          killerId: playerId,
+          victimId: msg.targetId
+        });
+      }
+      return;
+    }
+
+    if (msg.type === "mp_ko") {
       broadcast(currentRoom, { ...msg, from: playerId }, playerId);
     }
   });
 
-  ws.on("close", () => leaveRoom(ws, playerId, currentRoom));
+  ws.on("close", () => leaveRoom(playerId, currentRoom));
 });
 
 server.listen(PORT, () => console.log("MO7 server on", PORT));
