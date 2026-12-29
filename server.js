@@ -4,7 +4,7 @@ const WebSocket = require("ws");
 
 const PORT = process.env.PORT || 8080;
 const MAX_PLAYERS = 12;
-const BR_MIN_PLAYERS = 2;
+const BR_MIN_PLAYERS = 1; // يسمح باختبار باتل رويال بلاعب واحد
 const BR_QUEUE_SECONDS = 15;
 
 const server = http.createServer((req, res) => {
@@ -328,17 +328,28 @@ function updateBattleRoyale(match) {
   );
 
   if (match.phase === "bus" && elapsed >= 15) {
-    changeBRPhase(match, "drop", 25,
-      "الباص انتهى! اقفز بالمظلة إلى الجزيرة");
+    changeBRPhase(
+      match,
+      "drop",
+      25,
+      "الباص انتهى! اقفز بالمظلة إلى الجزيرة"
+    );
   } else if (match.phase === "drop" && elapsed >= 25) {
-    changeBRPhase(match, "active", 0,
-      "بدأت المعركة! ابحث عن الصناديق والأسلحة");
+    changeBRPhase(
+      match,
+      "active",
+      0,
+      "بدأت المعركة! ابحث عن الصناديق والأسلحة"
+    );
   }
 
   const alive = [...match.players.values()]
     .filter(ws => ws.brAlive);
 
-  if (alive.length <= 1 && match.players.size >= 2) {
+  if (
+    (match.players.size >= 2 && alive.length <= 1) ||
+    (match.players.size === 1 && alive.length === 0)
+  ) {
     finishBattleRoyale(match, alive[0] || null);
   }
 }
@@ -539,10 +550,16 @@ function brLeave(ws) {
     name: ws.playerName
   }, ws);
 
+  match.players.delete(ws.id);
+
   const alive = [...match.players.values()]
     .filter(p => p.brAlive);
 
-  if (alive.length <= 1 && match.players.size >= 2) {
+  if (match.players.size === 0) {
+    clearInterval(match.timer);
+    matches.delete(match.id);
+    lootMatches.delete(match.id);
+  } else if (alive.length <= 1 && match.players.size >= 2) {
     finishBattleRoyale(match, alive[0] || null);
   }
 }
