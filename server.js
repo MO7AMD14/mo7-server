@@ -1,4 +1,3 @@
-
 const http = require("http");
 const WebSocket = require("ws");
 
@@ -280,6 +279,9 @@ function startBattleRoyale() {
     ws.brMatch = match;
     ws.brAlive = true;
     ws.brLanded = false;
+    ws.brJumped = false;
+    ws.brHP = 100;
+    ws.brShield = 0;
     ws.brKills = 0;
     ws.brStreak = 0;
     ws.brXP = 0;
@@ -323,25 +325,8 @@ function startBattleRoyale() {
 function updateBattleRoyale(match) {
   if (!matches.has(match.id)) return;
 
-  const elapsed = Math.floor(
-    (Date.now() - match.phaseStartedAt) / 1000
-  );
-
-  if (match.phase === "bus" && elapsed >= 15) {
-    changeBRPhase(
-      match,
-      "drop",
-      25,
-      "الباص انتهى! اقفز بالمظلة إلى الجزيرة"
-    );
-  } else if (match.phase === "drop" && elapsed >= 25) {
-    changeBRPhase(
-      match,
-      "active",
-      0,
-      "بدأت المعركة! ابحث عن الصناديق والأسلحة"
-    );
-  }
+  // باتل رويال بدون مؤقّت للمباراة.
+  // اللاعب يختار وقت القفز من الباص بزر Space.
 
   const alive = [...match.players.values()]
     .filter(ws => ws.brAlive);
@@ -394,6 +379,8 @@ function finishBattleRoyale(match, winner) {
     ws.brMatch = null;
     ws.brAlive = false;
     ws.brLanded = false;
+    ws.brJumped = false;
+    ws.brHP = 0;
     ws.brInventory = [];
   }
 
@@ -403,8 +390,9 @@ function finishBattleRoyale(match, winner) {
 
 function brLand(ws, msg) {
   const match = ws.brMatch;
-  if (!match || !ws.brAlive || match.phase !== "drop") return;
+  if (!match || !ws.brAlive) return;
 
+  ws.brJumped = true;
   ws.brLanded = true;
 
   const x = Number(msg.x);
@@ -423,6 +411,63 @@ function brLand(ws, msg) {
     name: ws.playerName,
     position: ws.brPosition || null
   });
+
+  const allLanded = [...match.players.values()]
+    .every(p => !p.brAlive || p.brLanded);
+
+  if (allLanded && match.phase !== "active") {
+    changeBRPhase(
+      match,
+      "active",
+      0,
+      "بدأت المعركة! ابحث عن الصناديق والأسلحة"
+    );
+  }
+}
+
+function brJump(ws) {
+  const match = ws.brMatch;
+  if (!match || !ws.brAlive || ws.brLanded) return;
+
+  ws.brJumped = true;
+
+  broadcast(match.players, {
+    type: "br_player_jumped",
+    id: ws.id,
+    name: ws.playerName
+  }, ws);
+}
+
+function brDamage(ws, msg) {
+  const match = ws.brMatch;
+  if (!match || !ws.brAlive) return;
+
+  const targetId = String(msg.targetId || "");
+  const victim = match.players.get(targetId);
+
+  if (!victim || victim === ws || !victim.brAlive) return;
+
+  const damage = Math.max(
+    1,
+    Math.min(200, Number(msg.dmg) || 15)
+  );
+
+  victim.brHP = Math.max(
+    0,
+    (Number(victim.brHP) || 100) - damage
+  );
+
+  send(victim, {
+    type: "mp_hit",
+    from: ws.id,
+    targetId: victim.id,
+    dmg: damage,
+    hp: victim.brHP
+  });
+
+  if (victim.brHP <= 0) {
+    brEliminate(ws, { victimId: victim.id });
+  }
 }
 
 function brPickup(ws, msg) {
@@ -518,6 +563,12 @@ function brEliminate(ws, msg) {
   });
 
   broadcast(match.players, {
+    type: "mp_ko",
+    killerId: ws.id,
+    victimId: victim.id
+  });
+
+  broadcast(match.players, {
     type: "br_player_eliminated",
     victimId,
     killerId: ws.id,
@@ -593,6 +644,7 @@ wss.on("connection", ws => {
 
     if (!msg || typeof msg !== "object") return;
 
+    // الاسم والمظهر
     if (msg.type === "profile") {
       ws.playerName = cleanName(msg.name);
       ws.look = msg.look;
@@ -685,6 +737,7 @@ wss.on("connection", ws => {
       return;
     }
 
+    // دخول طابور باتل رويال
     if (msg.type === "br_join") {
       ws.playerName = cleanName(msg.name || ws.playerName);
       ws.look = msg.look || ws.look;
@@ -692,26 +745,46 @@ wss.on("connection", ws => {
       return;
     }
 
+    // مغادرة الطابور أو المباراة
     if (msg.type === "br_leave") {
       brLeave(ws);
       return;
     }
 
+    // القفز من الباص عند ضغط اللاعب على Space
+    if (msg.type === "br_jump") {
+      brJump(ws);
+      return;
+    }
+
+    // الهبوط
     if (msg.type === "br_land") {
       brLand(ws, msg);
       return;
     }
 
+    // ضرر لاعبي باتل رويال يتحقق منه السيرفر
+    if (msg.type === "mp_hit" && ws.brMatch) {
+      brDamage(ws, msg);
+      return;
+    }
+
+    // رسائل KO القديمة لا تحدد نتيجة باتل رويال
+    if (msg.type === "mp_ko" && ws.brMatch) return;
+
+    // التقاط الغنائم
     if (msg.type === "br_pickup") {
       brPickup(ws, msg);
       return;
     }
 
+    // تسجيل القتل
     if (msg.type === "br_eliminate") {
       brEliminate(ws, msg);
       return;
     }
 
+    // تحديث حركة لاعب باتل رويال
     if (msg.type === "br_state") {
       const match = ws.brMatch;
 
@@ -730,9 +803,12 @@ wss.on("connection", ws => {
       return;
     }
 
-    // توجيه تحديثات state الخاصة بالباتل رويال
-    // لأن اللعبة الحالية ترسل state وليس br_state.
-    if (msg.type === "state" && ws.brMatch && ws.brAlive) {
+    // تحديث حركة ومؤثرات لاعبي باتل رويال
+    if (
+      ws.brMatch &&
+      ws.brAlive &&
+      (msg.type === "state" || msg.type === "mp_shoot")
+    ) {
       broadcast(ws.brMatch.players, {
         ...msg,
         id: ws.id,
@@ -741,6 +817,7 @@ wss.on("connection", ws => {
       return;
     }
 
+    // تحديثات الرومات القديمة
     if (!ws.room) return;
 
     if (msg.type === "profile") {
