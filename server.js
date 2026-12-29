@@ -4,7 +4,7 @@ const WebSocket = require("ws");
 
 const PORT = process.env.PORT || 8080;
 const MAX_PLAYERS = 12;
-const BR_MIN_PLAYERS = 1; // يسمح باختبار باتل رويال بلاعب واحد
+const BR_MIN_PLAYERS = 1;
 const BR_QUEUE_SECONDS = 15;
 
 const server = http.createServer((req, res) => {
@@ -276,7 +276,7 @@ function startBattleRoyale() {
   matches.set(id, match);
   lootMatches.set(id, match.loot);
 
-  players.forEach((ws, index) => {
+  players.forEach(ws => {
     ws.brMatch = match;
     ws.brAlive = true;
     ws.brLanded = false;
@@ -447,8 +447,6 @@ function brPickup(ws, msg) {
 
   if (loot.type === "special") {
     item = "MO7";
-
-    // السلاح الخاص يلغي بقية أسلحة اللاعب.
     ws.brInventory = ["MO7"];
   } else {
     const items = [
@@ -595,7 +593,6 @@ wss.on("connection", ws => {
 
     if (!msg || typeof msg !== "object") return;
 
-    // الاسم والمظهر
     if (msg.type === "profile") {
       ws.playerName = cleanName(msg.name);
       ws.look = msg.look;
@@ -688,7 +685,6 @@ wss.on("connection", ws => {
       return;
     }
 
-    // دخول طابور باتل رويال
     if (msg.type === "br_join") {
       ws.playerName = cleanName(msg.name || ws.playerName);
       ws.look = msg.look || ws.look;
@@ -696,31 +692,26 @@ wss.on("connection", ws => {
       return;
     }
 
-    // مغادرة الطابور أو المباراة
     if (msg.type === "br_leave") {
       brLeave(ws);
       return;
     }
 
-    // الهبوط
     if (msg.type === "br_land") {
       brLand(ws, msg);
       return;
     }
 
-    // التقاط الغنائم
     if (msg.type === "br_pickup") {
       brPickup(ws, msg);
       return;
     }
 
-    // تسجيل القتل
     if (msg.type === "br_eliminate") {
       brEliminate(ws, msg);
       return;
     }
 
-    // تحديث حركة لاعب باتل رويال
     if (msg.type === "br_state") {
       const match = ws.brMatch;
 
@@ -739,7 +730,17 @@ wss.on("connection", ws => {
       return;
     }
 
-    // تحديثات الرومات القديمة
+    // توجيه تحديثات state الخاصة بالباتل رويال
+    // لأن اللعبة الحالية ترسل state وليس br_state.
+    if (msg.type === "state" && ws.brMatch && ws.brAlive) {
+      broadcast(ws.brMatch.players, {
+        ...msg,
+        id: ws.id,
+        from: ws.id
+      }, ws);
+      return;
+    }
+
     if (!ws.room) return;
 
     if (msg.type === "profile") {
