@@ -192,7 +192,14 @@ function publicLoot(loot) {
     z: v.z,
     y: v.y == null ? null : Number(v.y),
     taken: !!v.taken,
-    item: v.item || null
+    opened: !!v.opened,
+    item: v.item || null,
+    items: Array.isArray(v.items)
+      ? v.items.filter(item => item && !item.taken).map(item => ({
+          id: item.id,
+          item: item.item
+        }))
+      : undefined
   }));
 }
 
@@ -245,6 +252,154 @@ function spawnDroppedLoot(
   });
 
   return loot;
+}
+
+function spawnDeathCrate(match, x, z, items, ownerId = null) {
+  const id =
+    "crate_" +
+    Date.now().toString(36) +
+    "_" +
+    Math.random().toString(36).slice(2, 8);
+
+  const cleanItems = [...new Set(
+    (Array.isArray(items) ? items : [])
+      .map(item => String(item || "").trim().slice(0, 40))
+      .filter(Boolean)
+  )].slice(0, 12).map((item, index) => ({
+    id: `${id}_item_${index + 1}`,
+    item,
+    taken: false
+  }));
+
+  if (!cleanItems.length) return null;
+
+  const crate = {
+    id,
+    type: "death_crate",
+    x: Number(x) || 0,
+    z: Number(z) || 0,
+    y: null,
+    taken: false,
+    opened: false,
+    items: cleanItems,
+    ownerId
+  };
+
+  match.loot.set(id, crate);
+
+  broadcast(match.players, {
+    type: "br_loot_spawn",
+    matchId: match.id,
+    loot: publicLoot(new Map([[id, crate]]))[0]
+  });
+
+  return crate;
+}
+
+function brTakeCrateItem(ws, msg) {
+  const match = ws.brMatch;
+
+  if (!match || !ws.brAlive || !ws.brLanded) return;
+
+  const lootId = String(msg.lootId || "").slice(0, 80);
+  const itemId = String(msg.itemId || "").slice(0, 100);
+  const crate = match.loot.get(lootId);
+
+  if (
+    !crate ||
+    crate.type !== "death_crate" ||
+    crate.taken ||
+    !crate.opened
+  ) {
+    return;
+  }
+
+  if (
+    distance2D(ws.brPosition, crate) >
+    BR_PICKUP_DISTANCE + 1.5
+  ) {
+    send(ws, {
+      type: "br_pickup_failed",
+      lootId,
+      message: "اقترب من الصندوق أولاً"
+    });
+
+    return;
+  }
+
+  const entry = (crate.items || []).find(
+    item => item.id === itemId && !item.taken
+  );
+
+  if (!entry) {
+    send(ws, {
+      type: "br_pickup_failed",
+      lootId,
+      message: "العنصر غير متاح"
+    });
+
+    return;
+  }
+
+  entry.taken = true;
+
+  const item = String(entry.item || "AR");
+
+  if (item === "HEAL") {
+    ws.brHP = Math.min(
+      100,
+      (Number(ws.brHP) || 0) + 35
+    );
+
+  } else if (item === "SHIELD") {
+    ws.brShield = Math.min(
+      100,
+      (Number(ws.brShield) || 0) + 50
+    );
+
+  } else {
+    ws.brWeapon = item;
+
+    ws.brInventory = (ws.brInventory || []).filter(
+      value => value === "HEAL" || value === "SHIELD"
+    );
+
+    ws.brInventory.push(item);
+  }
+
+  const remaining = (crate.items || []).filter(
+    value => !value.taken
+  );
+
+  if (!remaining.length) {
+    crate.taken = true;
+  }
+
+  send(ws, {
+    type: "br_crate_item_taken",
+    lootId,
+    itemId,
+    item,
+    inventory: ws.brInventory || [],
+    hp: ws.brHP,
+    shield: ws.brShield,
+    remaining: remaining.map(value => ({
+      id: value.id,
+      item: value.item
+    })),
+    empty: !remaining.length
+  });
+
+  broadcast(match.players, {
+    type: "br_death_crate_state",
+    lootId,
+    opened: true,
+    remaining: remaining.map(value => ({
+      id: value.id,
+      item: value.item
+    })),
+    empty: !remaining.length
+  }, ws);
 }
 
 let queueTimer = null;
@@ -469,12 +624,22 @@ function damageBRPlayer(attacker, victim, damage, weapon) {
 }
 
 function updateBRBots(match) {
-  if (!matches.has(match.id) || match.finishing || match.phase !== "active") return;
+  if (
+    !matches.has(match.id) ||
+    match.finishing ||
+    match.phase !== "active"
+  ) {
+    return;
+  }
 
   const now = Date.now();
 
   const humans = [...match.players.values()].filter(
-    p => !p.isBot && p.brAlive && p.brLanded && p.brPosition
+    p =>
+      !p.isBot &&
+      p.brAlive &&
+      p.brLanded &&
+      p.brPosition
   );
 
   for (const bot of match.players.values()) {
@@ -483,23 +648,44 @@ function updateBRBots(match) {
     let target = null;
     let best = Infinity;
 
-    // A recent client raycast confirms that level geometry does not block sight.
     for (const human of humans) {
-      const d = distance2D(bot.brPosition, human.brPosition);
-      const visibleAt = bot.brVisibleBy ? bot.brVisibleBy.get(human.id) : 0;
-      const seesBot = !!visibleAt && now - visibleAt <= BR_BOT_VISIBILITY_TTL_MS;
+      const d = distance2D(
+        bot.brPosition,
+        human.brPosition
+      );
 
-      const dx = human.brPosition.x - bot.brPosition.x;
-      const dz = human.brPosition.z - bot.brPosition.z;
+      const visibleAt = bot.brVisibleBy
+        ? bot.brVisibleBy.get(human.id)
+        : 0;
+
+      const seesBot =
+        !!visibleAt &&
+        now - visibleAt <= BR_BOT_VISIBILITY_TTL_MS;
+
+      const dx =
+        human.brPosition.x - bot.brPosition.x;
+
+      const dz =
+        human.brPosition.z - bot.brPosition.z;
+
       const facing = Math.hypot(dx, dz) || 1;
 
       const fx = -Math.sin(bot.brRotation || 0);
       const fz = -Math.cos(bot.brRotation || 0);
 
-      const inFov = ((fx * dx + fz * dz) / facing) >= BR_BOT_FOV_COS;
-      const retaliating = bot.brTargetId === human.id && now < bot.brAggroUntil;
+      const inFov =
+        ((fx * dx + fz * dz) / facing) >=
+        BR_BOT_FOV_COS;
 
-      if (d <= BR_BOT_SIGHT && seesBot && (inFov || retaliating)) {
+      const retaliating =
+        bot.brTargetId === human.id &&
+        now < bot.brAggroUntil;
+
+      if (
+        d <= BR_BOT_SIGHT &&
+        seesBot &&
+        (inFov || retaliating)
+      ) {
         if (retaliating) {
           target = human;
           best = d;
@@ -515,15 +701,21 @@ function updateBRBots(match) {
 
     if (now < bot.botThinkAt) continue;
 
-    bot.botThinkAt = now + 320 + Math.random() * 240;
+    bot.botThinkAt =
+      now + 320 + Math.random() * 240;
 
     let dx = 0;
     let dz = 0;
     let moving = false;
 
     if (target) {
-      dx = target.brPosition.x - bot.brPosition.x;
-      dz = target.brPosition.z - bot.brPosition.z;
+      dx =
+        target.brPosition.x -
+        bot.brPosition.x;
+
+      dz =
+        target.brPosition.z -
+        bot.brPosition.z;
 
       const dist = Math.hypot(dx, dz) || 1;
 
@@ -531,9 +723,17 @@ function updateBRBots(match) {
         dx /= dist;
         dz /= dist;
         moving = true;
+
       } else {
-        const sx = -dz / dist * bot.botStrafeSign * 0.28;
-        const sz = dx / dist * bot.botStrafeSign * 0.28;
+        const sx =
+          -dz / dist *
+          bot.botStrafeSign *
+          0.28;
+
+        const sz =
+          dx / dist *
+          bot.botStrafeSign *
+          0.28;
 
         dx = sx;
         dz = sz;
@@ -546,21 +746,43 @@ function updateBRBots(match) {
       if (
         !bot.botWanderTarget ||
         now >= bot.botWanderAt ||
-        distance2D(bot.brPosition, bot.botWanderTarget) < 4
+        distance2D(
+          bot.brPosition,
+          bot.botWanderTarget
+        ) < 4
       ) {
         const a = Math.random() * Math.PI * 2;
         const r = 12 + Math.random() * 25;
 
         bot.botWanderTarget = {
-          x: Math.max(-178, Math.min(178, bot.brPosition.x + Math.cos(a) * r)),
-          z: Math.max(-178, Math.min(178, bot.brPosition.z + Math.sin(a) * r))
+          x: Math.max(
+            -178,
+            Math.min(
+              178,
+              bot.brPosition.x + Math.cos(a) * r
+            )
+          ),
+
+          z: Math.max(
+            -178,
+            Math.min(
+              178,
+              bot.brPosition.z + Math.sin(a) * r
+            )
+          )
         };
 
-        bot.botWanderAt = now + 4500 + Math.random() * 4500;
+        bot.botWanderAt =
+          now + 4500 + Math.random() * 4500;
       }
 
-      dx = bot.botWanderTarget.x - bot.brPosition.x;
-      dz = bot.botWanderTarget.z - bot.brPosition.z;
+      dx =
+        bot.botWanderTarget.x -
+        bot.brPosition.x;
+
+      dz =
+        bot.botWanderTarget.z -
+        bot.brPosition.z;
 
       const dist = Math.hypot(dx, dz) || 1;
 
@@ -572,11 +794,27 @@ function updateBRBots(match) {
       }
     }
 
-    const step = BR_BOT_SPEED * (BR_BOT_TICK_MS / 1000) * (target ? 1 : 0.72);
+    const step =
+      BR_BOT_SPEED *
+      (BR_BOT_TICK_MS / 1000) *
+      (target ? 1 : 0.72);
 
     if (moving) {
-      bot.brPosition.x = Math.max(-180, Math.min(180, bot.brPosition.x + dx * step));
-      bot.brPosition.z = Math.max(-180, Math.min(180, bot.brPosition.z + dz * step));
+      bot.brPosition.x = Math.max(
+        -180,
+        Math.min(
+          180,
+          bot.brPosition.x + dx * step
+        )
+      );
+
+      bot.brPosition.z = Math.max(
+        -180,
+        Math.min(
+          180,
+          bot.brPosition.z + dz * step
+        )
+      );
     }
 
     broadcast(match.players, {
@@ -593,19 +831,43 @@ function updateBRBots(match) {
       landed: true
     });
 
-    if (target && best <= 27 && now >= bot.botShotAt) {
-      bot.botShotAt = now + BR_BOT_SHOT_MIN_MS +
-        Math.random() * (BR_BOT_SHOT_MAX_MS - BR_BOT_SHOT_MIN_MS);
+    if (
+      target &&
+      best <= 27 &&
+      now >= bot.botShotAt
+    ) {
+      bot.botShotAt =
+        now +
+        BR_BOT_SHOT_MIN_MS +
+        Math.random() *
+        (
+          BR_BOT_SHOT_MAX_MS -
+          BR_BOT_SHOT_MIN_MS
+        );
 
-      const tx = target.brPosition.x - bot.brPosition.x;
-      const tz = target.brPosition.z - bot.brPosition.z;
+      const tx =
+        target.brPosition.x -
+        bot.brPosition.x;
+
+      const tz =
+        target.brPosition.z -
+        bot.brPosition.z;
+
       const len = Math.hypot(tx, tz) || 1;
 
       broadcast(match.players, {
         type: "mp_shoot",
         from: bot.id,
-        fromPos: [bot.brPosition.x, 1.25, bot.brPosition.z],
-        dir: [tx / len, 0, tz / len],
+        fromPos: [
+          bot.brPosition.x,
+          1.25,
+          bot.brPosition.z
+        ],
+        dir: [
+          tx / len,
+          0,
+          tz / len
+        ],
         len: Math.min(best, 27),
         color: [1, 0.72, 0.38]
       });
@@ -613,7 +875,15 @@ function updateBRBots(match) {
       damageBRPlayer(
         bot,
         target,
-        BR_BOT_DAMAGE_MIN + Math.floor(Math.random() * (BR_BOT_DAMAGE_MAX - BR_BOT_DAMAGE_MIN + 1)),
+        BR_BOT_DAMAGE_MIN +
+          Math.floor(
+            Math.random() *
+            (
+              BR_BOT_DAMAGE_MAX -
+              BR_BOT_DAMAGE_MIN +
+              1
+            )
+          ),
         "AR"
       );
     }
@@ -677,9 +947,15 @@ function startBattleRoyale() {
     ws.brXP = 0;
 
     ws.brInventory = [];
+    ws.brClientInventory = [];
     ws.brWeapon = "";
 
-    ws.brPosition = { x: 0, y: 0, z: 0 };
+    ws.brPosition = {
+      x: 0,
+      y: 0,
+      z: 0
+    };
+
     ws.brRotation = 0;
     ws.brLastHitAt = 0;
     ws.brClientVisibleBots = new Set();
@@ -688,7 +964,6 @@ function startBattleRoyale() {
     match.players.set(ws.id, ws);
   });
 
-  // إكمال العدد إلى 15 لاعبًا مهما كان عدد البشر.
   const botsNeeded = Math.max(
     0,
     MAX_PLAYERS - players.length
@@ -740,7 +1015,12 @@ function startBattleRoyale() {
 }
 
 function updateBattleRoyale(match) {
-  if (!matches.has(match.id) || match.finishing) return;
+  if (
+    !matches.has(match.id) ||
+    match.finishing
+  ) {
+    return;
+  }
 
   const alive = [...match.players.values()]
     .filter(ws => ws.brAlive);
@@ -757,7 +1037,12 @@ function updateBattleRoyale(match) {
 }
 
 function scheduleBattleRoyaleFinish(match, winner) {
-  if (!matches.has(match.id) || match.finishing) return;
+  if (
+    !matches.has(match.id) ||
+    match.finishing
+  ) {
+    return;
+  }
 
   match.finishing = true;
   match.phase = "finishing";
@@ -855,12 +1140,17 @@ function brLand(ws, msg) {
   ) {
     ws.brPosition = {
       x: Math.max(-2000, Math.min(2000, x)),
-      y: Number.isFinite(Number(msg.y)) ? Number(msg.y) : 0,
+      y: Number.isFinite(Number(msg.y))
+        ? Number(msg.y)
+        : 0,
       z: Math.max(-2000, Math.min(2000, z))
     };
   }
 
-  if (Array.isArray(msg.chests) && !match.chestsSeeded) {
+  if (
+    Array.isArray(msg.chests) &&
+    !match.chestsSeeded
+  ) {
     const supplied = msg.chests
       .slice(0, 600)
       .filter(
@@ -983,6 +1273,7 @@ function brDamage(ws, msg) {
   }
 
   const shotDir = msg.shotDir || null;
+
   const weaponName = String(
     msg.weapon || ws.brWeapon || ""
   ).toUpperCase();
@@ -1007,7 +1298,9 @@ function brDamage(ws, msg) {
 
     const dl = Math.hypot(dx, dz) || 1;
 
-    const aim = (sx * dx + sz * dz) / (sl * dl);
+    const aim =
+      (sx * dx + sz * dz) /
+      (sl * dl);
 
     if (aim < 0.82) return;
 
@@ -1065,7 +1358,11 @@ function brDamage(ws, msg) {
     ).slice(0, 48),
     dmg: damage,
     hp: victim.brHP,
-    shield: victim.brShield
+    shield: victim.brShield,
+    headshot: !!msg.headshot,
+    fromPosition: ws.brPosition
+      ? { ...ws.brPosition }
+      : null
   });
 
   if (victim.brHP <= 0) {
@@ -1073,7 +1370,8 @@ function brDamage(ws, msg) {
       victimId: victim.id,
       weapon: String(
         msg.weapon || ws.brWeapon || "unknown"
-      ).slice(0, 48)
+      ).slice(0, 48),
+      headshot: !!msg.headshot
     });
   }
 }
@@ -1117,6 +1415,29 @@ function brPickup(ws, msg) {
       lootId,
       message: "اقترب من الغنيمة أولاً"
     });
+
+    return;
+  }
+
+  if (loot.type === "death_crate") {
+    loot.opened = true;
+
+    send(ws, {
+      type: "br_death_crate_opened",
+      lootId,
+      items: (loot.items || [])
+        .filter(item => !item.taken)
+        .map(item => ({
+          id: item.id,
+          item: item.item
+        }))
+    });
+
+    broadcast(match.players, {
+      type: "br_death_crate_state",
+      lootId,
+      opened: true
+    }, ws);
 
     return;
   }
@@ -1223,36 +1544,20 @@ function brEliminate(ws, msg) {
 
   const dropped = [
     victim.brWeapon,
-    ...(victim.brInventory || [])
+    ...(victim.brInventory || []),
+    ...(victim.brClientInventory || [])
   ].filter(Boolean);
 
   if (
     victim.brLanded &&
     victim.brPosition
   ) {
-    dropped.slice(0, 6).forEach(
-      (item, index) => {
-        const angle =
-          index *
-          (
-            Math.PI * 2 /
-            Math.max(
-              1,
-              Math.min(dropped.length, 6)
-            )
-          );
-
-        spawnDroppedLoot(
-          match,
-          victim.brPosition.x +
-            Math.cos(angle) * 1.8,
-
-          victim.brPosition.z +
-            Math.sin(angle) * 1.8,
-
-          item
-        );
-      }
+    spawnDeathCrate(
+      match,
+      victim.brPosition.x,
+      victim.brPosition.z,
+      dropped,
+      victim.id
     );
   }
 
@@ -1268,7 +1573,8 @@ function brEliminate(ws, msg) {
     victimId,
     kills: ws.brKills,
     streak: ws.brStreak,
-    xp: ws.brXP
+    xp: ws.brXP,
+    headshot: !!msg.headshot
   });
 
   send(victim, {
@@ -1281,6 +1587,7 @@ function brEliminate(ws, msg) {
     weaponName: String(
       msg.weapon || ws.brWeapon || "unknown"
     ).slice(0, 48),
+    headshot: !!msg.headshot,
     kills: victim.brKills || 0
   });
 
@@ -1564,6 +1871,11 @@ wss.on("connection", ws => {
       return;
     }
 
+    if (msg.type === "br_crate_take") {
+      brTakeCrateItem(ws, msg);
+      return;
+    }
+
     if (msg.type === "br_eliminate") {
       return;
     }
@@ -1586,10 +1898,20 @@ wss.on("connection", ws => {
     if (msg.type === "br_visibility") {
       const match = ws.brMatch;
 
-      if (!match || !ws.brAlive || !ws.brLanded) return;
+      if (
+        !match ||
+        !ws.brAlive ||
+        !ws.brLanded
+      ) {
+        return;
+      }
 
       const ids = Array.isArray(msg.bots)
-        ? new Set(msg.bots.slice(0, MAX_PLAYERS).map(v => String(v).slice(0, 100)))
+        ? new Set(
+            msg.bots
+              .slice(0, MAX_PLAYERS)
+              .map(v => String(v).slice(0, 100))
+          )
         : new Set();
 
       ws.brClientVisibleBots = ids;
@@ -1603,7 +1925,10 @@ wss.on("connection", ws => {
         }
 
         if (ids.has(player.id)) {
-          player.brVisibleBy.set(ws.id, ws.brVisibilityAt);
+          player.brVisibleBy.set(
+            ws.id,
+            ws.brVisibilityAt
+          );
         } else {
           player.brVisibleBy.delete(ws.id);
         }
@@ -1627,7 +1952,9 @@ wss.on("connection", ws => {
       ) {
         ws.brPosition = {
           x: Math.max(-2000, Math.min(2000, Number(pos.x))),
-          y: Number.isFinite(Number(pos.y)) ? Number(pos.y) : 0,
+          y: Number.isFinite(Number(pos.y))
+            ? Number(pos.y)
+            : 0,
           z: Math.max(-2000, Math.min(2000, Number(pos.z)))
         };
       }
