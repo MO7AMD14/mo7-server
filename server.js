@@ -156,7 +156,7 @@ const BR_WEAPONS = [
 const BR_PICKUP_DISTANCE = 5.5;
 const BR_MAX_HIT_DISTANCE = 180;
 const BR_HIT_COOLDOWN_MS = 120;
-const BR_BOT_COUNT = 14;
+const BR_BOT_COUNT = MAX_PLAYERS - 1;
 const BR_BOT_TICK_MS = 350;
 
 function distance2D(a, b) {
@@ -363,8 +363,12 @@ function createLoot() {
   return loot;
 }
 
-function makeBRBot(match, index) {
-  const angle = (index / BR_BOT_COUNT) * Math.PI * 2;
+// إنشاء بوت باتل رويال
+function makeBRBot(match, index, totalBots = BR_BOT_COUNT) {
+  const angle =
+    (index / Math.max(1, totalBots)) *
+    Math.PI * 2;
+
   const radius = 95 + (index % 4) * 12;
 
   const bot = {
@@ -608,11 +612,14 @@ function startBattleRoyale() {
     match.players.set(ws.id, ws);
   });
 
-  // لو لاعب واحد فقط دخل، نكمل العدد بـ14 بوت.
-  if (players.length === 1) {
-    for (let i = 0; i < BR_BOT_COUNT; i++) {
-      makeBRBot(match, i);
-    }
+  // إكمال العدد إلى 15 لاعبًا مهما كان عدد البشر.
+  const botsNeeded = Math.max(
+    0,
+    MAX_PLAYERS - players.length
+  );
+
+  for (let i = 0; i < botsNeeded; i++) {
+    makeBRBot(match, i, botsNeeded);
   }
 
   const roster = [...match.players.values()].map(ws => ({
@@ -683,7 +690,6 @@ function scheduleBattleRoyaleFinish(match, winner) {
     clearInterval(match.timer);
   }
 
-  // نترك تحديثات موقع الفائز تعمل قليلًا حتى يستطيع المقصيون مشاهدته.
   match.finishTimer = setTimeout(() => {
     finishBattleRoyale(match, winner);
   }, 6500);
@@ -777,7 +783,6 @@ function brLand(ws, msg) {
     };
   }
 
-  // نتحقق من الإحداثيات التي يرسلها العميل قبل اعتماد الصناديق.
   if (Array.isArray(msg.chests) && !match.chestsSeeded) {
     const supplied = msg.chests
       .slice(0, 600)
@@ -881,9 +886,6 @@ function brDamage(ws, msg) {
   ) {
     return;
   }
-
-  // تحقق إضافي من معدل الإصابة والمسافة واتجاه الطلقة.
-  // هذا ليس raycasting كاملًا على السيرفر.
 
   const now = Date.now();
 
@@ -1036,8 +1038,6 @@ function brPickup(ws, msg) {
 
     return;
   }
-
-  // فتح الصندوق ينشئ غنيمة على الأرض، ويجب التقاطها بشكل منفصل.
 
   if (loot.type === "chest") {
     loot.taken = true;
@@ -1223,7 +1223,6 @@ function brEliminate(ws, msg) {
     p => !p.isBot
   );
 
-  // إذا انتهى كل اللاعبين الحقيقيين، تنتهي مباراة الفردي بالخسارة.
   if (humansAlive.length === 0) {
     scheduleBattleRoyaleFinish(match, null);
 
@@ -1320,8 +1319,6 @@ wss.on("connection", ws => {
       return;
     }
 
-    // Profile
-
     if (msg.type === "profile") {
       ws.playerName = cleanName(msg.name);
       ws.look = msg.look;
@@ -1335,8 +1332,6 @@ wss.on("connection", ws => {
 
       return;
     }
-
-    // Join room
 
     if (msg.type === "join") {
       if (ws.brMatch || ws.brQueued) {
@@ -1440,8 +1435,6 @@ wss.on("connection", ws => {
       return;
     }
 
-    // Battle Royale queue
-
     if (msg.type === "br_join") {
       ws.playerName = cleanName(
         msg.name || ws.playerName
@@ -1477,8 +1470,6 @@ wss.on("connection", ws => {
       return;
     }
 
-    // Legacy KO messages cannot directly eliminate BR players.
-
     if (
       msg.type === "mp_ko" &&
       ws.brMatch
@@ -1490,8 +1481,6 @@ wss.on("connection", ws => {
       brPickup(ws, msg);
       return;
     }
-
-    // Elimination is server-controlled.
 
     if (msg.type === "br_eliminate") {
       return;
@@ -1511,8 +1500,6 @@ wss.on("connection", ws => {
 
       return;
     }
-
-    // Battle Royale movement
 
     if (msg.type === "br_state") {
       const match = ws.brMatch;
@@ -1553,8 +1540,6 @@ wss.on("connection", ws => {
       return;
     }
 
-    // Battle Royale player state and shooting effects
-
     if (
       ws.brMatch &&
       ws.brAlive &&
@@ -1571,8 +1556,6 @@ wss.on("connection", ws => {
 
       return;
     }
-
-    // Normal rooms
 
     if (!ws.room) return;
 
