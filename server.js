@@ -155,7 +155,9 @@ const BR_WEAPONS = [
 
 const BR_PICKUP_DISTANCE = 5.5;
 const BR_MAX_HIT_DISTANCE = 180;
-const BR_HIT_COOLDOWN_MS = 90;
+const BR_HIT_COOLDOWN_MS = 120;
+const BR_BOT_COUNT = 14;
+const BR_BOT_TICK_MS = 350;
 
 function distance2D(a, b) {
   if (!a || !b) return Infinity;
@@ -172,6 +174,7 @@ function publicLoot(loot) {
     type: v.type,
     x: v.x,
     z: v.z,
+    y: v.y == null ? null : Number(v.y),
     taken: !!v.taken,
     item: v.item || null
   }));
@@ -209,6 +212,7 @@ function spawnDroppedLoot(
     type: "drop",
     x: Number(x) || 0,
     z: Number(z) || 0,
+    y: null,
     taken: false,
     item: String(item || "AR"),
     ownerId
@@ -346,27 +350,193 @@ function brJoin(ws) {
 function createLoot() {
   const loot = new Map();
 
-  for (const chest of BR_MAP.chests) {
-    loot.set(chest.id, {
-      id: chest.id,
-      type: "chest",
-      x: chest.x,
-      z: chest.z,
-      taken: false,
-      item: null
-    });
-  }
-
   loot.set("MO7_SPECIAL", {
     id: "MO7_SPECIAL",
     type: "special",
     x: BR_MAP.mo7Position.x,
     z: BR_MAP.mo7Position.z,
+    y: 0,
     taken: false,
     item: "MO7"
   });
 
   return loot;
+}
+
+function makeBRBot(match, index) {
+  const angle = (index / BR_BOT_COUNT) * Math.PI * 2;
+  const radius = 95 + (index % 4) * 12;
+
+  const bot = {
+    id: `bot_${match.id}_${index + 1}`,
+    playerName: `BOT ${String(index + 1).padStart(2, "0")}`,
+    look: { bot: true, color: index % 6 },
+    readyState: WebSocket.OPEN,
+    isBot: true,
+    send() {},
+    brMatch: match,
+    brAlive: true,
+    brLanded: true,
+    brJumped: true,
+    brHP: 100,
+    brShield: 0,
+    brKills: 0,
+    brStreak: 0,
+    brXP: 0,
+    brInventory: [],
+    brWeapon: "AR",
+
+    brPosition: {
+      x: Math.max(-170, Math.min(170, Math.cos(angle) * radius)),
+      z: Math.max(-170, Math.min(170, Math.sin(angle) * radius))
+    },
+
+    brLastHitAt: 0,
+    botThinkAt: Date.now() + 800 + index * 120,
+    botShotAt: Date.now() + 1800 + index * 90
+  };
+
+  match.players.set(bot.id, bot);
+
+  return bot;
+}
+
+function damageBRPlayer(attacker, victim, damage, weapon) {
+  if (!victim || !victim.brAlive) return;
+
+  let remaining = Math.max(
+    1,
+    Math.min(35, Number(damage) || 12)
+  );
+
+  const shieldDamage = Math.min(
+    Number(victim.brShield) || 0,
+    remaining
+  );
+
+  victim.brShield = Math.max(
+    0,
+    (Number(victim.brShield) || 0) - shieldDamage
+  );
+
+  remaining -= shieldDamage;
+
+  victim.brHP = Math.max(
+    0,
+    (Number(victim.brHP) || 100) - remaining
+  );
+
+  send(victim, {
+    type: "mp_hit",
+    from: attacker.id,
+    targetId: victim.id,
+    weapon: String(weapon || "AR").slice(0, 48),
+    dmg: Math.max(1, Math.min(35, Number(damage) || 12)),
+    hp: victim.brHP,
+    shield: victim.brShield
+  });
+
+  if (victim.brHP <= 0) {
+    brEliminate(attacker, {
+      victimId: victim.id,
+      weapon: weapon || "AR"
+    });
+  }
+}
+
+function updateBRBots(match) {
+  if (!matches.has(match.id) || match.finishing) return;
+
+  const humans = [...match.players.values()].filter(
+    p => !p.isBot && p.brAlive && p.brLanded
+  );
+
+  if (!humans.length) return;
+
+  const now = Date.now();
+
+  for (const bot of match.players.values()) {
+    if (!bot.isBot || !bot.brAlive) continue;
+
+    let target = null;
+    let best = Infinity;
+
+    for (const human of humans) {
+      if (!human.brAlive) continue;
+
+      const d = distance2D(
+        bot.brPosition,
+        human.brPosition
+      );
+
+      if (d < best) {
+        best = d;
+        target = human;
+      }
+    }
+
+    if (!target) continue;
+
+    const dx = target.brPosition.x - bot.brPosition.x;
+    const dz = target.brPosition.z - bot.brPosition.z;
+    const dist = Math.hypot(dx, dz) || 1;
+
+    if (now >= bot.botThinkAt) {
+      bot.botThinkAt = now + 300 + Math.random() * 450;
+
+      const step = Math.min(
+        5.5,
+        Math.max(1.2, dist - 10)
+      );
+
+      if (dist > 8) {
+        bot.brPosition.x += dx / dist * step;
+        bot.brPosition.z += dz / dist * step;
+      } else {
+        const side = Number(bot.id.slice(-1)) % 2 ? 1 : -1;
+
+        bot.brPosition.x += (-dz / dist) * side * 2.5;
+        bot.brPosition.z += (dx / dist) * side * 2.5;
+      }
+
+      bot.brPosition.x = Math.max(
+        -190,
+        Math.min(190, bot.brPosition.x)
+      );
+
+      bot.brPosition.z = Math.max(
+        -190,
+        Math.min(190, bot.brPosition.z)
+      );
+
+      broadcast(match.players, {
+        type: "br_state",
+        id: bot.id,
+        from: bot.id,
+
+        position: {
+          x: bot.brPosition.x,
+          y: 0,
+          z: bot.brPosition.z
+        },
+
+        rotation: Math.atan2(-dx, -dz),
+        animation: now / 500,
+        landed: true
+      });
+    }
+
+    if (best <= 58 && now >= bot.botShotAt) {
+      bot.botShotAt = now + 950 + Math.random() * 700;
+
+      damageBRPlayer(
+        bot,
+        target,
+        8 + Math.floor(Math.random() * 7),
+        "AR"
+      );
+    }
+  }
 }
 
 function startBattleRoyale() {
@@ -405,7 +575,8 @@ function startBattleRoyale() {
     createdAt: Date.now(),
     phaseStartedAt: Date.now(),
     timer: null,
-    winner: null
+    winner: null,
+    chestsSeeded: false
   };
 
   matches.set(id, match);
@@ -437,10 +608,17 @@ function startBattleRoyale() {
     match.players.set(ws.id, ws);
   });
 
-  const roster = players.map(ws => ({
+  // لو لاعب واحد فقط دخل، نكمل العدد بـ14 بوت.
+  if (players.length === 1) {
+    for (let i = 0; i < BR_BOT_COUNT; i++) {
+      makeBRBot(match, i);
+    }
+  }
+
+  const roster = [...match.players.values()].map(ws => ({
     ...info(ws),
     alive: true,
-    landed: false
+    landed: !!ws.brLanded
   }));
 
   for (const ws of players) {
@@ -471,10 +649,15 @@ function startBattleRoyale() {
   match.timer = setInterval(() => {
     updateBattleRoyale(match);
   }, 1000);
+
+  match.botTimer = setInterval(
+    () => updateBRBots(match),
+    BR_BOT_TICK_MS
+  );
 }
 
 function updateBattleRoyale(match) {
-  if (!matches.has(match.id)) return;
+  if (!matches.has(match.id) || match.finishing) return;
 
   const alive = [...match.players.values()]
     .filter(ws => ws.brAlive);
@@ -483,11 +666,27 @@ function updateBattleRoyale(match) {
     (match.players.size >= 2 && alive.length <= 1) ||
     (match.players.size === 1 && alive.length === 0)
   ) {
-    finishBattleRoyale(
+    scheduleBattleRoyaleFinish(
       match,
       alive[0] || null
     );
   }
+}
+
+function scheduleBattleRoyaleFinish(match, winner) {
+  if (!matches.has(match.id) || match.finishing) return;
+
+  match.finishing = true;
+  match.phase = "finishing";
+
+  if (match.timer) {
+    clearInterval(match.timer);
+  }
+
+  // نترك تحديثات موقع الفائز تعمل قليلًا حتى يستطيع المقصيون مشاهدته.
+  match.finishTimer = setTimeout(() => {
+    finishBattleRoyale(match, winner);
+  }, 6500);
 }
 
 function changeBRPhase(
@@ -512,6 +711,14 @@ function finishBattleRoyale(match, winner) {
   if (!matches.has(match.id)) return;
 
   clearInterval(match.timer);
+
+  if (match.botTimer) {
+    clearInterval(match.botTimer);
+  }
+
+  if (match.finishTimer) {
+    clearTimeout(match.finishTimer);
+  }
 
   match.phase = "ended";
   match.winner = winner ? winner.id : null;
@@ -570,6 +777,42 @@ function brLand(ws, msg) {
     };
   }
 
+  // نتحقق من الإحداثيات التي يرسلها العميل قبل اعتماد الصناديق.
+  if (Array.isArray(msg.chests) && !match.chestsSeeded) {
+    const supplied = msg.chests
+      .slice(0, 600)
+      .filter(
+        c =>
+          c &&
+          typeof c.id === "string" &&
+          Number.isFinite(Number(c.x)) &&
+          Number.isFinite(Number(c.z)) &&
+          Math.abs(Number(c.x)) <= 200 &&
+          Math.abs(Number(c.z)) <= 200
+      );
+
+    for (const c of supplied) {
+      const id = c.id.slice(0, 60);
+
+      if (!/^chest_[a-zA-Z0-9_-]{1,48}$/.test(id)) {
+        continue;
+      }
+
+      match.loot.set(id, {
+        id,
+        type: "chest",
+        x: Number(c.x),
+        y: Number(c.y) || 0,
+        z: Number(c.z),
+        taken: false,
+        item: null
+      });
+    }
+
+    match.chestsSeeded = true;
+    syncLoot(match);
+  }
+
   broadcast(match.players, {
     type: "br_player_landed",
     id: ws.id,
@@ -620,6 +863,7 @@ function brDamage(ws, msg) {
 
   if (
     !match ||
+    match.finishing ||
     !ws.brAlive ||
     !ws.brLanded
   ) {
@@ -638,8 +882,8 @@ function brDamage(ws, msg) {
     return;
   }
 
-  // The client reports a hit; the server applies strict rate, range and damage limits.
-  // This is not full server-side raycasting, because the current client sends no authoritative shot trace.
+  // تحقق إضافي من معدل الإصابة والمسافة واتجاه الطلقة.
+  // هذا ليس raycasting كاملًا على السيرفر.
 
   const now = Date.now();
 
@@ -655,6 +899,42 @@ function brDamage(ws, msg) {
       ws.brPosition,
       victim.brPosition
     ) > BR_MAX_HIT_DISTANCE
+  ) {
+    return;
+  }
+
+  const shotDir = msg.shotDir || null;
+  const weaponName = String(
+    msg.weapon || ws.brWeapon || ""
+  ).toUpperCase();
+
+  if (
+    shotDir &&
+    Number.isFinite(Number(shotDir[0])) &&
+    Number.isFinite(Number(shotDir[2]))
+  ) {
+    const sx = Number(shotDir[0]);
+    const sz = Number(shotDir[2]);
+
+    const sl = Math.hypot(sx, sz) || 1;
+
+    const dx =
+      Number(victim.brPosition.x) -
+      Number(ws.brPosition.x);
+
+    const dz =
+      Number(victim.brPosition.z) -
+      Number(ws.brPosition.z);
+
+    const dl = Math.hypot(dx, dz) || 1;
+
+    const aim = (sx * dx + sz * dz) / (sl * dl);
+
+    if (aim < 0.82) return;
+
+  } else if (
+    !weaponName.includes("GRENADE") &&
+    !weaponName.includes("EXPLOSIVE")
   ) {
     return;
   }
@@ -682,22 +962,23 @@ function brDamage(ws, msg) {
 
   victim.brShield = Math.max(
     0,
-    (Number(victim.brShield) || 0) -
-    shieldDamage
+    (Number(victim.brShield) || 0) - shieldDamage
   );
 
   remaining -= shieldDamage;
 
   victim.brHP = Math.max(
     0,
-    (Number(victim.brHP) || 100) -
-    remaining
+    (Number(victim.brHP) || 100) - remaining
   );
 
   send(victim, {
     type: "mp_hit",
     from: ws.id,
     targetId: victim.id,
+    weapon: String(
+      msg.weapon || ws.brWeapon || "unknown"
+    ).slice(0, 48),
     dmg: damage,
     hp: victim.brHP,
     shield: victim.brShield
@@ -705,7 +986,10 @@ function brDamage(ws, msg) {
 
   if (victim.brHP <= 0) {
     brEliminate(ws, {
-      victimId: victim.id
+      victimId: victim.id,
+      weapon: String(
+        msg.weapon || ws.brWeapon || "unknown"
+      ).slice(0, 48)
     });
   }
 }
@@ -753,8 +1037,7 @@ function brPickup(ws, msg) {
     return;
   }
 
-  // Opening a chest creates a real, shared ground drop;
-  // the player must pick it up separately.
+  // فتح الصندوق ينشئ غنيمة على الأرض، ويجب التقاطها بشكل منفصل.
 
   if (loot.type === "chest") {
     loot.taken = true;
@@ -767,8 +1050,8 @@ function brPickup(ws, msg) {
 
     const drop = spawnDroppedLoot(
       match,
-      loot.x,
-      loot.z,
+      loot.x + 1.1,
+      loot.z + 0.6,
       item
     );
 
@@ -910,6 +1193,12 @@ function brEliminate(ws, msg) {
     type: "br_eliminated",
     killer: info(ws),
     killerId: ws.id,
+    weapon: String(
+      msg.weapon || ws.brWeapon || "unknown"
+    ).slice(0, 48),
+    weaponName: String(
+      msg.weapon || ws.brWeapon || "unknown"
+    ).slice(0, 48),
     kills: victim.brKills || 0
   });
 
@@ -930,8 +1219,16 @@ function brEliminate(ws, msg) {
   const alive = [...match.players.values()]
     .filter(p => p.brAlive);
 
-  if (alive.length <= 1) {
-    finishBattleRoyale(
+  const humansAlive = alive.filter(
+    p => !p.isBot
+  );
+
+  // إذا انتهى كل اللاعبين الحقيقيين، تنتهي مباراة الفردي بالخسارة.
+  if (humansAlive.length === 0) {
+    scheduleBattleRoyaleFinish(match, null);
+
+  } else if (alive.length <= 1) {
+    scheduleBattleRoyaleFinish(
       match,
       alive[0] || null
     );
@@ -959,17 +1256,25 @@ function brLeave(ws) {
   const alive = [...match.players.values()]
     .filter(p => p.brAlive);
 
-  if (match.players.size === 0) {
+  const humansRemaining = [...match.players.values()]
+    .some(p => !p.isBot);
+
+  if (!humansRemaining) {
     clearInterval(match.timer);
+
+    if (match.botTimer) {
+      clearInterval(match.botTimer);
+    }
+
+    if (match.finishTimer) {
+      clearTimeout(match.finishTimer);
+    }
 
     matches.delete(match.id);
     lootMatches.delete(match.id);
 
-  } else if (
-    alive.length <= 1 &&
-    match.players.size >= 2
-  ) {
-    finishBattleRoyale(
+  } else if (alive.length <= 1) {
+    scheduleBattleRoyaleFinish(
       match,
       alive[0] || null
     );
@@ -1015,7 +1320,7 @@ wss.on("connection", ws => {
       return;
     }
 
-    // الاسم والمظهر
+    // Profile
 
     if (msg.type === "profile") {
       ws.playerName = cleanName(msg.name);
@@ -1030,6 +1335,8 @@ wss.on("connection", ws => {
 
       return;
     }
+
+    // Join room
 
     if (msg.type === "join") {
       if (ws.brMatch || ws.brQueued) {
@@ -1133,7 +1440,7 @@ wss.on("connection", ws => {
       return;
     }
 
-    // دخول طابور باتل رويال
+    // Battle Royale queue
 
     if (msg.type === "br_join") {
       ws.playerName = cleanName(
@@ -1147,28 +1454,20 @@ wss.on("connection", ws => {
       return;
     }
 
-    // مغادرة الطابور أو المباراة
-
     if (msg.type === "br_leave") {
       brLeave(ws);
       return;
     }
-
-    // القفز من الباص
 
     if (msg.type === "br_jump") {
       brJump(ws);
       return;
     }
 
-    // الهبوط
-
     if (msg.type === "br_land") {
       brLand(ws, msg);
       return;
     }
-
-    // ضرر لاعبي باتل رويال
 
     if (
       msg.type === "mp_hit" &&
@@ -1178,7 +1477,7 @@ wss.on("connection", ws => {
       return;
     }
 
-    // رسائل KO القديمة لا تحدد نتيجة باتل رويال
+    // Legacy KO messages cannot directly eliminate BR players.
 
     if (
       msg.type === "mp_ko" &&
@@ -1187,15 +1486,12 @@ wss.on("connection", ws => {
       return;
     }
 
-    // التقاط الغنائم
-
     if (msg.type === "br_pickup") {
       brPickup(ws, msg);
       return;
     }
 
-    // الإقصاء لا يُقبل كأمر مباشر من العميل.
-    // السيرفر وحده يستدعيه بعد احتساب الضرر.
+    // Elimination is server-controlled.
 
     if (msg.type === "br_eliminate") {
       return;
@@ -1206,9 +1502,6 @@ wss.on("connection", ws => {
       ws.brMatch &&
       ws.brAlive
     ) {
-      // Keep only bounded display metadata;
-      // authoritative weapon ownership is server-managed.
-
       ws.brClientInventory =
         Array.isArray(msg.items)
           ? msg.items
@@ -1219,7 +1512,7 @@ wss.on("connection", ws => {
       return;
     }
 
-    // تحديث حركة لاعب باتل رويال
+    // Battle Royale movement
 
     if (msg.type === "br_state") {
       const match = ws.brMatch;
@@ -1260,7 +1553,7 @@ wss.on("connection", ws => {
       return;
     }
 
-    // تحديث حركة ومؤثرات لاعبي باتل رويال
+    // Battle Royale player state and shooting effects
 
     if (
       ws.brMatch &&
@@ -1279,7 +1572,7 @@ wss.on("connection", ws => {
       return;
     }
 
-    // تحديثات الرومات القديمة
+    // Normal rooms
 
     if (!ws.room) return;
 
