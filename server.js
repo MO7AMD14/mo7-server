@@ -27,6 +27,70 @@ const wss = new WebSocket.Server({
 
 const rooms = new Map();
 const brQueue = new Map();
+const newSeed = () => 1 + Math.floor(Math.random() * 2147483645);
+
+// مواقع البيوت في باتل رويال (مطابقة لخريطة index.html)
+const BR_HOUSES = [[-16.7,-49.3],[11.3,-49.5],[-72.8,22.9],[44.5,-27.9],[70.8,-48.9],[-99,-48.8],[-73.3,-43.8],[77.6,47.3],[73.6,75.4],[105,50.5],[-10.4,76.3],[14.6,104],[83,8.6],[-57.9,-99.1],[-26.7,-102.1],[-37.4,101.8],[58.6,106.8],[-134.3,-59.6],[-129.2,-34.6],[-223.7,-194.2],[-198.3,-218.7],[-167.4,-191.8],[-140,-216.2],[-87.3,-198.6],[-38,-219.3],[-10.8,-199.8],[16,-220.2],[37.8,-192.4],[120.9,-220.4],[147.7,-198.7],[192.4,-196.5],[218.3,-216.9],[220.3,-191.9],[-219.3,-163.9],[-222.7,-139.9],[-115.4,-169.7],[-91,-140.8],[-62.4,-147.9],[63.5,-144.3],[92.9,-144.9],[224,-144.6],[-220.5,-113.5],[-219.1,-89.3],[-172.7,-88.5],[-145.1,-92.3],[-88.6,-95.8],[11.7,-91.2],[94,-115.6],[92.7,-90.5],[170.3,-90.4],[222.4,-91.9],[-217.2,-38.1],[119.7,-59.7],[146.5,-40.6],[166.1,-65.4],[220.6,-65.9],[223.1,-41.4],[-218.6,8.2],[221.8,-15],[-222.4,40.7],[-216.6,66.5],[-169.7,66.2],[-143.4,60],[-113.3,59.9],[-87.9,66.2],[218,62.9],[-223.5,92.8],[-198.6,119.5],[-167.1,111.5],[-141.4,89.1],[-89.5,116.6],[89.3,111.8],[120.8,111.5],[146.1,118.4],[165.3,87.8],[171.6,112.4],[222.9,94.9],[-219,168.3],[-113.1,140.7],[-66.2,172.1],[42,144.5],[95.8,171.6],[218.3,140.5],[-219.4,200.1],[-191.2,220.7],[-165,220.5],[-112.1,217.6],[-62.6,200.1],[-64.9,224.3],[-37.6,219.4],[-11.7,219.5],[15.8,219.7],[61,220.7],[90.7,218.3],[119.8,218.6],[145.2,215.7],[172.2,221.7],[218.6,219.3],[1.3,180],[158.3,183.8],[-189.4,-46]];
+function inHouse(x, z) {
+  return BR_HOUSES.some(([hx, hz]) => Math.abs(x - hx) < 9 && Math.abs(z - hz) < 8.5);
+}
+// الزون: [انتظار, مدة التضييق, نصف القطر, الضرر كل ثانية]
+const ZONE_STAGES = [[60, 45, 190, 2], [35, 35, 100, 4], [30, 30, 45, 6], [25, 25, 12, 10]];
+const ZONE_START = 380;
+function newZone() {
+  return { x: 0, z: 0, r: ZONE_START, dps: 1, next: 0, shrinking: false, t: 0,
+    tx: Math.random() * 180 - 90, tz: Math.random() * 180 - 90 };
+}
+function zoneKill(match, victim) {
+  if (!victim.brAlive || match.finishing) return;
+  victim.brAlive = false;
+  if (victim.brPosition) {
+    spawnDeathCrate(match, victim.brPosition.x, victim.brPosition.z,
+      [victim.brWeapon, ...(victim.brInventory || []), ...(victim.brClientInventory || [])].filter(Boolean),
+      victim.id, victim.isBot ? null : victim.brPosition.y);
+  }
+  send(victim, { type: "br_eliminated", killer: { name: "الزون" }, killerId: null, weapon: "", weaponName: "الزون", kills: victim.brKills || 0 });
+  broadcast(match.players, { type: "br_player_eliminated", victimId: victim.id, killerId: null, victimName: victim.playerName, killerName: "الزون" });
+  const alive = [...match.players.values()].filter(p => p.brAlive);
+  if (!alive.some(p => !p.isBot)) scheduleBattleRoyaleFinish(match, null);
+  else if (alive.length <= 1) scheduleBattleRoyaleFinish(match, alive[0] || null);
+}
+function updateZone(match) {
+  if (match.phase !== "active") return;
+  const zone = match.zone;
+  zone.t++;
+  let time = zone.t, from = ZONE_START;
+  zone.shrinking = false;
+  zone.next = 0;
+  for (const [wait, shrink, to, dps] of ZONE_STAGES) {
+    if (time < wait) { zone.r = from; zone.next = wait - time; break; }
+    time -= wait;
+    zone.dps = dps;
+    if (time < shrink) { zone.r = from + (to - from) * (time / shrink); zone.shrinking = true; break; }
+    time -= shrink;
+    from = zone.r = to;
+  }
+  const k = (ZONE_START - zone.r) / (ZONE_START - 12);
+  zone.x = zone.tx * k;
+  zone.z = zone.tz * k;
+  broadcast(match.players, { type: "br_zone", x: zone.x, z: zone.z, r: zone.r, next: zone.next, shrinking: zone.shrinking });
+  for (const p of [...match.players.values()]) {
+    if (!p.brAlive || !p.brLanded || distance2D(p.brPosition, zone) <= zone.r) continue;
+    if (!p.isBot) send(p, { type: "br_zone_hit", dmg: zone.dps });
+    else if ((p.brHP -= zone.dps) <= 0) zoneKill(match, p);
+  }
+}
+
+function botSpawn(match) {
+  let p = { x: 0, y: 0, z: 0 };
+  for (let i = 0; i < 80; i++) {
+    const c = { x: Math.random() * 440 - 220, y: 0, z: Math.random() * 440 - 220 };
+    if (inHouse(c.x, c.z)) continue;
+    p = c;
+    if ([...match.players.values()].every(o => !o.isBot || distance2D(o.brPosition, c) > 50)) break;
+  }
+  return p;
+}
 const matches = new Map();
 const lootMatches = new Map();
 
@@ -82,6 +146,7 @@ function newRoom(code, isPublic, map) {
     code,
     isPublic,
     map: String(map || "city").slice(0, 20),
+    worldSeed: newSeed(),
     players: new Map()
   };
 
@@ -222,7 +287,8 @@ function spawnDroppedLoot(
   x,
   z,
   item,
-  ownerId = null
+  ownerId = null,
+  y = null
 ) {
   const id =
     "drop_" +
@@ -235,7 +301,7 @@ function spawnDroppedLoot(
     type: "drop",
     x: Number(x) || 0,
     z: Number(z) || 0,
-    y: null,
+    y,
     taken: false,
     item: String(item || "AR"),
     ownerId
@@ -254,7 +320,7 @@ function spawnDroppedLoot(
   return loot;
 }
 
-function spawnDeathCrate(match, x, z, items, ownerId = null) {
+function spawnDeathCrate(match, x, z, items, ownerId = null, y = null) {
   const id =
     "crate_" +
     Date.now().toString(36) +
@@ -278,7 +344,7 @@ function spawnDeathCrate(match, x, z, items, ownerId = null) {
     type: "death_crate",
     x: Number(x) || 0,
     z: Number(z) || 0,
-    y: null,
+    y,
     taken: false,
     opened: false,
     items: cleanItems,
@@ -536,8 +602,7 @@ function createLoot() {
 
 // إنشاء بوت باتل رويال
 function makeBRBot(match, index, totalBots = BR_BOT_COUNT) {
-  const angle = (index / Math.max(1, totalBots)) * Math.PI * 2;
-  const radius = 92 + (index % 4) * 10;
+  const angle = Math.random() * Math.PI * 2;
   const now = Date.now();
 
   const bot = {
@@ -558,11 +623,7 @@ function makeBRBot(match, index, totalBots = BR_BOT_COUNT) {
     brXP: 0,
     brInventory: [],
     brWeapon: "AR",
-    brPosition: {
-      x: Math.max(-175, Math.min(175, Math.cos(angle) * radius)),
-      y: 0,
-      z: Math.max(-175, Math.min(175, Math.sin(angle) * radius))
-    },
+    brPosition: botSpawn(match),
     brRotation: Math.atan2(-Math.cos(angle), -Math.sin(angle)),
     brLastHitAt: 0,
     brTargetId: null,
@@ -756,17 +817,17 @@ function updateBRBots(match) {
 
         bot.botWanderTarget = {
           x: Math.max(
-            -178,
+            -232,
             Math.min(
-              178,
+              232,
               bot.brPosition.x + Math.cos(a) * r
             )
           ),
 
           z: Math.max(
-            -178,
+            -232,
             Math.min(
-              178,
+              232,
               bot.brPosition.z + Math.sin(a) * r
             )
           )
@@ -794,24 +855,44 @@ function updateBRBots(match) {
       }
     }
 
+    const outside = distance2D(bot.brPosition, match.zone) > match.zone.r - 6;
+    if (outside && !target) {
+      const zx = match.zone.x - bot.brPosition.x;
+      const zz = match.zone.z - bot.brPosition.z;
+      const zl = Math.hypot(zx, zz) || 1;
+      dx = zx / zl;
+      dz = zz / zl;
+      moving = true;
+      bot.brRotation = Math.atan2(-dx, -dz);
+    }
+
     const step =
       BR_BOT_SPEED *
       (BR_BOT_TICK_MS / 1000) *
       (target ? 1 : 0.72);
 
+    if (moving && inHouse(bot.brPosition.x + dx * step, bot.brPosition.z + dz * step)) {
+      // يلف حول البيت بدل ما يقف عنده
+      const turn = [[-dz, dx], [dz, -dx]].find(([ax, az]) =>
+        !inHouse(bot.brPosition.x + ax * step, bot.brPosition.z + az * step));
+      if (turn) [dx, dz] = turn;
+      else moving = false;
+      bot.botWanderTarget = null;
+    }
+
     if (moving) {
       bot.brPosition.x = Math.max(
-        -180,
+        -235,
         Math.min(
-          180,
+          235,
           bot.brPosition.x + dx * step
         )
       );
 
       bot.brPosition.z = Math.max(
-        -180,
+        -235,
         Math.min(
-          180,
+          235,
           bot.brPosition.z + dz * step
         )
       );
@@ -927,8 +1008,15 @@ function startBattleRoyale() {
     phaseStartedAt: Date.now(),
     timer: null,
     winner: null,
-    chestsSeeded: false
+    chestsSeeded: false,
+    worldSeed: newSeed(),
+    zone: newZone()
   };
+
+  const busAngle = Math.random() * Math.PI * 2;
+  const bx = Math.round(Math.cos(busAngle) * 215);
+  const bz = Math.round(Math.sin(busAngle) * 215);
+  const mapData = { bus: { start: { x: -bx, z: -bz }, end: { x: bx, z: bz } } };
 
   matches.set(id, match);
   lootMatches.set(id, match.loot);
@@ -984,6 +1072,8 @@ function startBattleRoyale() {
       type: "br_match_found",
       matchId: id,
       map: BR_MAP,
+      mapData,
+      worldSeed: match.worldSeed,
       phase: match.phase,
       players: roster,
       playerId: ws.id,
@@ -1021,6 +1111,9 @@ function updateBattleRoyale(match) {
   ) {
     return;
   }
+
+  updateZone(match);
+  if (match.finishing) return;
 
   const alive = [...match.players.values()]
     .filter(ws => ws.brAlive);
@@ -1159,8 +1252,8 @@ function brLand(ws, msg) {
           typeof c.id === "string" &&
           Number.isFinite(Number(c.x)) &&
           Number.isFinite(Number(c.z)) &&
-          Math.abs(Number(c.x)) <= 200 &&
-          Math.abs(Number(c.z)) <= 200
+          Math.abs(Number(c.x)) <= 260 &&
+          Math.abs(Number(c.z)) <= 260
       );
 
     for (const c of supplied) {
@@ -1455,7 +1548,9 @@ function brPickup(ws, msg) {
       match,
       loot.x + 1.1,
       loot.z + 0.6,
-      item
+      item,
+      null,
+      loot.y
     );
 
     broadcast(match.players, {
@@ -1557,7 +1652,8 @@ function brEliminate(ws, msg) {
       victim.brPosition.x,
       victim.brPosition.z,
       dropped,
-      victim.id
+      victim.id,
+      victim.isBot ? null : victim.brPosition.y
     );
   }
 
@@ -1808,6 +1904,7 @@ wss.on("connection", ws => {
         room: room.isPublic ? "" : room.code,
         public: room.isPublic,
         map: room.map,
+        worldSeed: room.worldSeed,
         players: others
       });
 
@@ -1843,6 +1940,12 @@ wss.on("connection", ws => {
 
     if (msg.type === "br_jump") {
       brJump(ws);
+      return;
+    }
+
+    if (msg.type === "br_zone_death") {
+      const match = ws.brMatch;
+      if (match && distance2D(ws.brPosition, match.zone) > match.zone.r - 2) zoneKill(match, ws);
       return;
     }
 
