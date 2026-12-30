@@ -50,7 +50,15 @@ const broadcast = (players, data, except = null) => {
 const info = ws => ({
   id: ws.id,
   name: ws.playerName,
-  look: ws.look
+  look: ws.look || null,
+  isBot: !!ws.isBot,
+  alive: ws.brMatch ? !!ws.brAlive : true,
+  position: ws.brPosition ? {
+    x: Number(ws.brPosition.x) || 0,
+    y: Number(ws.brPosition.y) || 0,
+    z: Number(ws.brPosition.z) || 0
+  } : null,
+  rotation: Number(ws.brRotation) || 0
 });
 
 function makeCode() {
@@ -158,6 +166,14 @@ const BR_MAX_HIT_DISTANCE = 180;
 const BR_HIT_COOLDOWN_MS = 120;
 const BR_BOT_COUNT = MAX_PLAYERS - 1;
 const BR_BOT_TICK_MS = 350;
+const BR_BOT_SIGHT = 38;
+const BR_BOT_FOV_COS = Math.cos((92 * Math.PI / 180) / 2);
+const BR_BOT_DAMAGE_MIN = 4;
+const BR_BOT_DAMAGE_MAX = 7;
+const BR_BOT_SHOT_MIN_MS = 2600;
+const BR_BOT_SHOT_MAX_MS = 3900;
+const BR_BOT_VISIBILITY_TTL_MS = 1200;
+const BR_BOT_SPEED = 3.2;
 
 function distance2D(a, b) {
   if (!a || !b) return Infinity;
@@ -365,16 +381,14 @@ function createLoot() {
 
 // إنشاء بوت باتل رويال
 function makeBRBot(match, index, totalBots = BR_BOT_COUNT) {
-  const angle =
-    (index / Math.max(1, totalBots)) *
-    Math.PI * 2;
-
-  const radius = 95 + (index % 4) * 12;
+  const angle = (index / Math.max(1, totalBots)) * Math.PI * 2;
+  const radius = 92 + (index % 4) * 10;
+  const now = Date.now();
 
   const bot = {
     id: `bot_${match.id}_${index + 1}`,
     playerName: `BOT ${String(index + 1).padStart(2, "0")}`,
-    look: { bot: true, color: index % 6 },
+    look: null,
     readyState: WebSocket.OPEN,
     isBot: true,
     send() {},
@@ -389,15 +403,21 @@ function makeBRBot(match, index, totalBots = BR_BOT_COUNT) {
     brXP: 0,
     brInventory: [],
     brWeapon: "AR",
-
     brPosition: {
-      x: Math.max(-170, Math.min(170, Math.cos(angle) * radius)),
-      z: Math.max(-170, Math.min(170, Math.sin(angle) * radius))
+      x: Math.max(-175, Math.min(175, Math.cos(angle) * radius)),
+      y: 0,
+      z: Math.max(-175, Math.min(175, Math.sin(angle) * radius))
     },
-
+    brRotation: Math.atan2(-Math.cos(angle), -Math.sin(angle)),
     brLastHitAt: 0,
-    botThinkAt: Date.now() + 800 + index * 120,
-    botShotAt: Date.now() + 1800 + index * 90
+    brTargetId: null,
+    brAggroUntil: 0,
+    brVisibleBy: new Map(),
+    botThinkAt: now + 500 + index * 90,
+    botShotAt: now + 2500 + index * 110,
+    botWanderAt: now + 800 + index * 130,
+    botWanderTarget: null,
+    botStrafeSign: index % 2 ? 1 : -1
   };
 
   match.players.set(bot.id, bot);
@@ -449,15 +469,13 @@ function damageBRPlayer(attacker, victim, damage, weapon) {
 }
 
 function updateBRBots(match) {
-  if (!matches.has(match.id) || match.finishing) return;
-
-  const humans = [...match.players.values()].filter(
-    p => !p.isBot && p.brAlive && p.brLanded
-  );
-
-  if (!humans.length) return;
+  if (!matches.has(match.id) || match.finishing || match.phase !== "active") return;
 
   const now = Date.now();
+
+  const humans = [...match.players.values()].filter(
+    p => !p.isBot && p.brAlive && p.brLanded && p.brPosition
+  );
 
   for (const bot of match.players.values()) {
     if (!bot.isBot || !bot.brAlive) continue;
@@ -465,78 +483,137 @@ function updateBRBots(match) {
     let target = null;
     let best = Infinity;
 
+    // A recent client raycast confirms that level geometry does not block sight.
     for (const human of humans) {
-      if (!human.brAlive) continue;
+      const d = distance2D(bot.brPosition, human.brPosition);
+      const visibleAt = bot.brVisibleBy ? bot.brVisibleBy.get(human.id) : 0;
+      const seesBot = !!visibleAt && now - visibleAt <= BR_BOT_VISIBILITY_TTL_MS;
 
-      const d = distance2D(
-        bot.brPosition,
-        human.brPosition
-      );
+      const dx = human.brPosition.x - bot.brPosition.x;
+      const dz = human.brPosition.z - bot.brPosition.z;
+      const facing = Math.hypot(dx, dz) || 1;
 
-      if (d < best) {
-        best = d;
-        target = human;
+      const fx = -Math.sin(bot.brRotation || 0);
+      const fz = -Math.cos(bot.brRotation || 0);
+
+      const inFov = ((fx * dx + fz * dz) / facing) >= BR_BOT_FOV_COS;
+      const retaliating = bot.brTargetId === human.id && now < bot.brAggroUntil;
+
+      if (d <= BR_BOT_SIGHT && seesBot && (inFov || retaliating)) {
+        if (retaliating) {
+          target = human;
+          best = d;
+          break;
+        }
+
+        if (d < best) {
+          best = d;
+          target = human;
+        }
       }
     }
 
-    if (!target) continue;
+    if (now < bot.botThinkAt) continue;
 
-    const dx = target.brPosition.x - bot.brPosition.x;
-    const dz = target.brPosition.z - bot.brPosition.z;
-    const dist = Math.hypot(dx, dz) || 1;
+    bot.botThinkAt = now + 320 + Math.random() * 240;
 
-    if (now >= bot.botThinkAt) {
-      bot.botThinkAt = now + 300 + Math.random() * 450;
+    let dx = 0;
+    let dz = 0;
+    let moving = false;
 
-      const step = Math.min(
-        5.5,
-        Math.max(1.2, dist - 10)
-      );
+    if (target) {
+      dx = target.brPosition.x - bot.brPosition.x;
+      dz = target.brPosition.z - bot.brPosition.z;
 
-      if (dist > 8) {
-        bot.brPosition.x += dx / dist * step;
-        bot.brPosition.z += dz / dist * step;
+      const dist = Math.hypot(dx, dz) || 1;
+
+      if (dist > 13) {
+        dx /= dist;
+        dz /= dist;
+        moving = true;
       } else {
-        const side = Number(bot.id.slice(-1)) % 2 ? 1 : -1;
+        const sx = -dz / dist * bot.botStrafeSign * 0.28;
+        const sz = dx / dist * bot.botStrafeSign * 0.28;
 
-        bot.brPosition.x += (-dz / dist) * side * 2.5;
-        bot.brPosition.z += (dx / dist) * side * 2.5;
+        dx = sx;
+        dz = sz;
+        moving = true;
       }
 
-      bot.brPosition.x = Math.max(
-        -190,
-        Math.min(190, bot.brPosition.x)
-      );
+      bot.brRotation = Math.atan2(-dx, -dz);
 
-      bot.brPosition.z = Math.max(
-        -190,
-        Math.min(190, bot.brPosition.z)
-      );
+    } else {
+      if (
+        !bot.botWanderTarget ||
+        now >= bot.botWanderAt ||
+        distance2D(bot.brPosition, bot.botWanderTarget) < 4
+      ) {
+        const a = Math.random() * Math.PI * 2;
+        const r = 12 + Math.random() * 25;
+
+        bot.botWanderTarget = {
+          x: Math.max(-178, Math.min(178, bot.brPosition.x + Math.cos(a) * r)),
+          z: Math.max(-178, Math.min(178, bot.brPosition.z + Math.sin(a) * r))
+        };
+
+        bot.botWanderAt = now + 4500 + Math.random() * 4500;
+      }
+
+      dx = bot.botWanderTarget.x - bot.brPosition.x;
+      dz = bot.botWanderTarget.z - bot.brPosition.z;
+
+      const dist = Math.hypot(dx, dz) || 1;
+
+      if (dist > 1.2) {
+        dx /= dist;
+        dz /= dist;
+        moving = true;
+        bot.brRotation = Math.atan2(-dx, -dz);
+      }
+    }
+
+    const step = BR_BOT_SPEED * (BR_BOT_TICK_MS / 1000) * (target ? 1 : 0.72);
+
+    if (moving) {
+      bot.brPosition.x = Math.max(-180, Math.min(180, bot.brPosition.x + dx * step));
+      bot.brPosition.z = Math.max(-180, Math.min(180, bot.brPosition.z + dz * step));
+    }
+
+    broadcast(match.players, {
+      type: "br_state",
+      id: bot.id,
+      from: bot.id,
+      position: {
+        x: bot.brPosition.x,
+        y: 0,
+        z: bot.brPosition.z
+      },
+      rotation: bot.brRotation,
+      animation: moving ? "walk" : "idle",
+      landed: true
+    });
+
+    if (target && best <= 27 && now >= bot.botShotAt) {
+      bot.botShotAt = now + BR_BOT_SHOT_MIN_MS +
+        Math.random() * (BR_BOT_SHOT_MAX_MS - BR_BOT_SHOT_MIN_MS);
+
+      const tx = target.brPosition.x - bot.brPosition.x;
+      const tz = target.brPosition.z - bot.brPosition.z;
+      const len = Math.hypot(tx, tz) || 1;
 
       broadcast(match.players, {
-        type: "br_state",
-        id: bot.id,
+        type: "mp_shoot",
         from: bot.id,
-
-        position: {
-          x: bot.brPosition.x,
-          y: 0,
-          z: bot.brPosition.z
-        },
-
-        rotation: Math.atan2(-dx, -dz),
-        animation: now / 500,
-        landed: true
+        fromPos: [bot.brPosition.x, 1.25, bot.brPosition.z],
+        dir: [tx / len, 0, tz / len],
+        len: Math.min(best, 27),
+        color: [1, 0.72, 0.38]
       });
-    }
-
-    if (best <= 58 && now >= bot.botShotAt) {
-      bot.botShotAt = now + 950 + Math.random() * 700;
 
       damageBRPlayer(
         bot,
         target,
-        8 + Math.floor(Math.random() * 7),
+        BR_BOT_DAMAGE_MIN + Math.floor(Math.random() * (BR_BOT_DAMAGE_MAX - BR_BOT_DAMAGE_MIN + 1)),
         "AR"
       );
     }
@@ -602,12 +679,11 @@ function startBattleRoyale() {
     ws.brInventory = [];
     ws.brWeapon = "";
 
-    ws.brPosition = {
-      x: 0,
-      z: 0
-    };
-
+    ws.brPosition = { x: 0, y: 0, z: 0 };
+    ws.brRotation = 0;
     ws.brLastHitAt = 0;
+    ws.brClientVisibleBots = new Set();
+    ws.brVisibilityAt = 0;
 
     match.players.set(ws.id, ws);
   });
@@ -779,6 +855,7 @@ function brLand(ws, msg) {
   ) {
     ws.brPosition = {
       x: Math.max(-2000, Math.min(2000, x)),
+      y: Number.isFinite(Number(msg.y)) ? Number(msg.y) : 0,
       z: Math.max(-2000, Math.min(2000, z))
     };
   }
@@ -942,6 +1019,11 @@ function brDamage(ws, msg) {
   }
 
   ws.brLastHitAt = now;
+
+  if (victim.isBot) {
+    victim.brTargetId = ws.id;
+    victim.brAggroUntil = now + 12000;
+  }
 
   const requested = Number(msg.dmg);
 
@@ -1501,6 +1583,35 @@ wss.on("connection", ws => {
       return;
     }
 
+    if (msg.type === "br_visibility") {
+      const match = ws.brMatch;
+
+      if (!match || !ws.brAlive || !ws.brLanded) return;
+
+      const ids = Array.isArray(msg.bots)
+        ? new Set(msg.bots.slice(0, MAX_PLAYERS).map(v => String(v).slice(0, 100)))
+        : new Set();
+
+      ws.brClientVisibleBots = ids;
+      ws.brVisibilityAt = Date.now();
+
+      for (const player of match.players.values()) {
+        if (!player.isBot) continue;
+
+        if (!player.brVisibleBy) {
+          player.brVisibleBy = new Map();
+        }
+
+        if (ids.has(player.id)) {
+          player.brVisibleBy.set(ws.id, ws.brVisibilityAt);
+        } else {
+          player.brVisibleBy.delete(ws.id);
+        }
+      }
+
+      return;
+    }
+
     if (msg.type === "br_state") {
       const match = ws.brMatch;
 
@@ -1515,16 +1626,14 @@ wss.on("connection", ws => {
         Number.isFinite(Number(pos.z))
       ) {
         ws.brPosition = {
-          x: Math.max(
-            -2000,
-            Math.min(2000, Number(pos.x))
-          ),
-
-          z: Math.max(
-            -2000,
-            Math.min(2000, Number(pos.z))
-          )
+          x: Math.max(-2000, Math.min(2000, Number(pos.x))),
+          y: Number.isFinite(Number(pos.y)) ? Number(pos.y) : 0,
+          z: Math.max(-2000, Math.min(2000, Number(pos.z)))
         };
+      }
+
+      if (Number.isFinite(Number(msg.rotation))) {
+        ws.brRotation = Number(msg.rotation);
       }
 
       broadcast(match.players, {
