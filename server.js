@@ -1088,9 +1088,8 @@ function startBRMatch(players, mode) {
     makeBRBot(match, i, botsNeeded);
   }
 
-  [...match.players.values()].forEach((p, i) => {
-    p.brTeam = Math.floor(i / BR_TEAM_SIZE[mode]);
-  });
+  assignTeams([...match.players.values()], BR_TEAM_SIZE[mode]);
+  for (const p of match.players.values()) p.brGroup = null;
   // زميل الفريق يبدأ جنب زميله
   for (const p of match.players.values()) {
     if (!p.isBot) continue;
@@ -1807,6 +1806,347 @@ function brLeave(ws) {
   }
 }
 
+
+// ===============================
+// الحسابات والمجموعات (Party)
+// الهوية بتتأكد من توكن Firebase على السيرفر، من غير أي Service Account
+// ===============================
+const crypto = require("crypto");
+const https = require("https");
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "mo7-5f4e8";
+const FIREBASE_DB_URL = (process.env.FIREBASE_DB_URL || "https://mo7-5f4e8-default-rtdb.firebaseio.com").replace(/\/$/, "");
+const FIREBASE_CERTS_URL = process.env.FIREBASE_CERTS_URL ||
+  "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+const PARTY_MAX = 3;
+const INVITE_TTL_MS = 60000;
+const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS) || 25000;
+
+function getJSON(url) {
+  return new Promise((resolve, reject) => {
+    const lib = url.startsWith("https:") ? https : http;
+    const req = lib.get(url, res => {
+      let body = "";
+      res.on("data", d => { body += d; });
+      res.on("end", () => {
+        if (res.statusCode !== 200) return reject(new Error("HTTP " + res.statusCode));
+        try { resolve({ data: JSON.parse(body), headers: res.headers }); } catch (e) { reject(e); }
+      });
+    });
+    req.setTimeout(10000, () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+  });
+}
+
+let certCache = { keys: null, until: 0 };
+async function verifyIdToken(token) {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 3) throw new Error("bad token");
+  const decode = v => JSON.parse(Buffer.from(v, "base64url").toString("utf8"));
+  const header = decode(parts[0]);
+  const body = decode(parts[1]);
+  if (header.alg !== "RS256") throw new Error("bad alg");
+  if (!certCache.keys || Date.now() > certCache.until || !certCache.keys[header.kid]) {
+    const r = await getJSON(FIREBASE_CERTS_URL);
+    const age = /max-age=(\d+)/.exec(r.headers["cache-control"] || "");
+    certCache = { keys: r.data, until: Date.now() + (age ? Number(age[1]) : 3600) * 1000 };
+  }
+  const key = certCache.keys[header.kid];
+  if (!key) throw new Error("unknown key");
+  const ok = crypto.verify("RSA-SHA256", Buffer.from(parts[0] + "." + parts[1]), key, Buffer.from(parts[2], "base64url"));
+  const now = Math.floor(Date.now() / 1000);
+  if (!ok || body.aud !== FIREBASE_PROJECT_ID ||
+      body.iss !== "https://securetoken.google.com/" + FIREBASE_PROJECT_ID ||
+      !body.sub || body.exp < now || body.iat > now + 300) {
+    throw new Error("invalid token");
+  }
+  return body.sub;
+}
+
+// القراءة من قاعدة البيانات بتوكن اللاعب نفسه، فقواعد الأمان هي اللي بتحكم
+async function dbGet(path, token) {
+  return (await getJSON(`${FIREBASE_DB_URL}/${path}.json?auth=${encodeURIComponent(token)}`)).data;
+}
+
+async function authSocket(ws, token) {
+  const uid = await verifyIdToken(token);
+  const username = await dbGet(`users/${uid}/username`, token);
+  if (!username) throw new Error("no profile");
+  ws.uid = uid;
+  ws.username = String(username).slice(0, 16);
+  ws.token = token;
+}
+
+const online = new Map();      // uid -> سوكيت الأصدقاء
+const gameSockets = new Map(); // uid -> Set من سوكيتات اللعب
+const partyOf = new Map();     // uid -> party
+const invites = new Map();     // "from>to" -> وقت الانتهاء
+let partyCounter = 0;
+
+const partySize = uid => (partyOf.get(uid) ? partyOf.get(uid).members.size : 0);
+const inParty = ws => !!ws.uid && partySize(ws.uid) > 1;
+const busyInGame = uid => [...(gameSockets.get(uid) || [])].some(g => g.room || g.brMatch || g.brQueued);
+
+function sendUid(uid, data) {
+  const s = online.get(uid);
+  if (s) send(s, data);
+}
+
+function partyState(party) {
+  return {
+    type: "party_state",
+    leader: party.leader,
+    members: [...party.members.values()].map(m => ({
+      uid: m.uid, name: m.name, look: m.look, online: online.has(m.uid)
+    }))
+  };
+}
+
+function pushParty(party, note) {
+  const state = partyState(party);
+  for (const uid of party.members.keys()) {
+    sendUid(uid, state);
+    if (note) sendUid(uid, { type: "party_note", text: note });
+  }
+}
+
+function newParty(sock) {
+  const party = { id: "P" + (++partyCounter), leader: sock.uid, members: new Map(), pending: null };
+  addMember(party, sock);
+  return party;
+}
+
+function addMember(party, sock) {
+  party.members.set(sock.uid, { uid: sock.uid, name: sock.username, look: sock.look || null, timer: null });
+  partyOf.set(sock.uid, party);
+}
+
+function removeFromParty(uid, note) {
+  const party = partyOf.get(uid);
+  if (!party) return;
+  const member = party.members.get(uid);
+  clearTimeout(member.timer);
+  cancelPartyQueue(party, "تغيرت المجموعة، ابدأ البحث من جديد");
+  party.members.delete(uid);
+  partyOf.delete(uid);
+  sendUid(uid, { type: "party_state", leader: null, members: [] });
+
+  if (party.members.size <= 1) {
+    for (const other of party.members.keys()) {
+      partyOf.delete(other);
+      sendUid(other, { type: "party_state", leader: null, members: [] });
+      if (note) sendUid(other, { type: "party_note", text: note });
+    }
+    return;
+  }
+  if (party.leader === uid) party.leader = party.members.keys().next().value;
+  pushParty(party, note);
+}
+
+// بدء الباتل رويال للمجموعة: الكل لازم يوصل قبل ما يدخلوا الطابور مع بعض
+function cancelPartyQueue(party, message) {
+  const pending = party.pending;
+  const queued = [...brQueue.values()].filter(g => g.brGroup === party.id);
+  if (pending) {
+    clearTimeout(pending.timer);
+    party.pending = null;
+  }
+  const targets = new Set([...(pending ? pending.sockets.values() : []), ...queued]);
+  for (const g of queued) removeFromQueue(g);
+  for (const g of targets) g.brGroup = null;
+  if (!pending && !queued.length) return;
+  for (const uid of party.members.keys()) sendUid(uid, { type: "br_party_cancel", message });
+}
+
+function cancelGroupOf(ws) {
+  const party = ws.uid && partyOf.get(ws.uid);
+  if (party && party.id === ws.brGroup && !ws.brMatch) cancelPartyQueue(party, "تم إلغاء البحث");
+}
+
+function brPartyJoin(ws) {
+  const party = partyOf.get(ws.uid);
+  const mode = ws.brMode;
+  const fail = message => send(ws, { type: "br_error", message });
+
+  if (!party.pending) {
+    if (party.leader !== ws.uid) return fail("قائد المجموعة بس هو اللي يبدأ البحث");
+    if (party.members.size > BR_TEAM_SIZE[mode]) {
+      return fail(mode === "solo"
+        ? "السولو لوحدك بس. اخرج من المجموعة أو اختار دو أو تريو"
+        : "عدد المجموعة أكبر من حجم الفريق في الطور ده");
+    }
+    const away = [...party.members.keys()].find(uid => !online.has(uid));
+    if (away) return fail("في لاعب في المجموعة مش متصل");
+    party.pending = {
+      mode,
+      sockets: new Map(),
+      timer: setTimeout(() => cancelPartyQueue(party, "لاعب في المجموعة مادخلش الطابور في الوقت"), 15000)
+    };
+    for (const uid of party.members.keys()) {
+      if (uid !== ws.uid) sendUid(uid, { type: "br_party_go", mode });
+    }
+  }
+
+  if (mode !== party.pending.mode) return;
+  ws.brGroup = party.id;
+  party.pending.sockets.set(ws.uid, ws);
+  if (party.pending.sockets.size < party.members.size) {
+    send(ws, { type: "br_queue_joined", message: "في انتظار باقي المجموعة" });
+    return;
+  }
+
+  const group = [...party.pending.sockets.values()];
+  clearTimeout(party.pending.timer);
+  party.pending = null;
+  if (brQueue.size + group.length > MAX_PLAYERS) {
+    for (const g of group) send(g, { type: "br_error", message: "طابور باتل رويال ممتلئ، حاول بعد قليل" });
+    return;
+  }
+  for (const g of group) {
+    g.brGroup = party.id;
+    brJoin(g);
+  }
+}
+
+// الفرق: المجموعات الأول (ماتتقسمش)، بعدين اللاعبين لوحدهم، بعدين البوتات
+function assignTeams(players, size) {
+  const groups = new Map();
+  const singles = [];
+  for (const p of players) {
+    if (p.brGroup) {
+      if (!groups.has(p.brGroup)) groups.set(p.brGroup, []);
+      groups.get(p.brGroup).push(p);
+    } else singles.push([p]);
+  }
+  const bins = [];
+  for (const unit of [...[...groups.values()].sort((a, b) => b.length - a.length), ...singles]) {
+    let i = bins.findIndex(n => n + unit.length <= size);
+    if (i < 0) i = bins.push(0) - 1;
+    bins[i] += unit.length;
+    for (const p of unit) p.brTeam = i;
+  }
+}
+
+async function socialMessage(ws, msg) {
+  if (msg.type === "acc_social") {
+    await authSocket(ws, msg.token);
+    ws.social = true;
+    ws.look = msg.look || null;
+    const previous = online.get(ws.uid);
+    if (previous && previous !== ws) {
+      send(previous, { type: "session_replaced" });
+      previous.social = false;
+    }
+    online.set(ws.uid, ws);
+    send(ws, { type: "acc_ok" });
+    const party = partyOf.get(ws.uid);
+    if (party) {
+      const me = party.members.get(ws.uid);
+      clearTimeout(me.timer);
+      me.look = ws.look;
+      me.name = ws.username;
+      pushParty(party);
+    } else send(ws, { type: "party_state", leader: null, members: [] });
+    return;
+  }
+
+  if (!ws.social || !ws.uid) return;
+  const me = ws.uid;
+  const party = partyOf.get(me);
+  const note = text => send(ws, { type: "party_note", text });
+
+  if (msg.type === "party_token") {
+    if (await verifyIdToken(msg.token) === me) ws.token = msg.token;
+    return;
+  }
+
+  if (msg.type === "party_look") {
+    ws.look = msg.look || null;
+    if (party) { party.members.get(me).look = ws.look; pushParty(party); }
+    return;
+  }
+
+  if (msg.type === "party_invite") {
+    const to = String(msg.to || "");
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(to) || to === me) return;
+    if (party && party.leader !== me) return note("قائد المجموعة بس هو اللي يدعو");
+    if (partySize(me) >= PARTY_MAX) return note("المجموعة كاملة");
+    if (party && party.members.has(to)) return note("اللاعب ده معاك بالفعل");
+    if (msg.token && await verifyIdToken(msg.token) === me) ws.token = msg.token;
+    if (await dbGet(`friends/${me}/${to}`, ws.token) !== true) return note("تقدر تدعو أصدقاءك بس");
+    if (!online.has(to)) return note("صاحبك مش متصل دلوقتي");
+    invites.set(me + ">" + to, Date.now() + INVITE_TTL_MS);
+    sendUid(to, { type: "party_invite", from: me, fromName: ws.username });
+    return note("اتبعتت الدعوة");
+  }
+
+  if (msg.type === "party_accept" || msg.type === "party_decline") {
+    const from = String(msg.from || "");
+    const expires = invites.get(from + ">" + me);
+    invites.delete(from + ">" + me);
+    if (msg.type === "party_decline") {
+      if (expires) sendUid(from, { type: "party_note", text: ws.username + " رفض الدعوة" });
+      return;
+    }
+    const host = online.get(from);
+    if (!expires || expires < Date.now() || !host) return note("الدعوة انتهت");
+    if (busyInGame(me)) return note("اخرج من الماتش أو الغرفة الأول");
+    let target = partyOf.get(from);
+    if (target && target.leader !== from) return note("الدعوة انتهت");
+    if (target && target === partyOf.get(me)) return;
+    if (target && target.members.size >= PARTY_MAX) return note("المجموعة كاملة");
+    // لاعب واحد = مجموعة واحدة بس
+    if (partyOf.has(me)) removeFromParty(me, ws.username + " خرج من المجموعة");
+    target = partyOf.get(from) || newParty(host);
+    cancelPartyQueue(target, "المجموعة اتغيرت، ابدأ البحث من جديد");
+    addMember(target, ws);
+    pushParty(target, ws.username + " انضم للمجموعة");
+    return;
+  }
+
+  if (msg.type === "party_leave") {
+    removeFromParty(me, ws.username + " خرج من المجموعة");
+    return;
+  }
+
+  if (msg.type === "party_kick") {
+    const uid = String(msg.uid || "");
+    if (!party || party.leader !== me || uid === me || !party.members.has(uid)) return note("مش مسموح");
+    sendUid(uid, { type: "party_note", text: "قائد المجموعة أخرجك" });
+    removeFromParty(uid, party.members.get(uid).name + " اتشال من المجموعة");
+    return;
+  }
+
+  if (msg.type === "acc_logout") {
+    removeFromParty(me, ws.username + " خرج من المجموعة");
+    online.delete(me);
+    ws.social = false;
+    ws.uid = null;
+  }
+}
+
+function socialClose(ws) {
+  if (!ws.uid) return;
+  const uid = ws.uid;
+  if (ws.social) {
+    if (online.get(uid) !== ws) return;
+    online.delete(uid);
+    const party = partyOf.get(uid);
+    if (!party) return;
+    // مهلة لإعادة الاتصال قبل ما يتشال من المجموعة
+    cancelPartyQueue(party, "لاعب انقطع اتصاله");
+    const member = party.members.get(uid);
+    clearTimeout(member.timer);
+    member.timer = setTimeout(() => removeFromParty(uid, member.name + " انقطع اتصاله"), RECONNECT_GRACE_MS);
+    pushParty(party, member.name + " انقطع اتصاله، في انتظار رجوعه");
+    return;
+  }
+  const set = gameSockets.get(uid);
+  if (set) {
+    set.delete(ws);
+    if (!set.size) gameSockets.delete(uid);
+  }
+}
+
 // ===============================
 // WEBSOCKET CONNECTION
 // ===============================
@@ -1830,6 +2170,7 @@ wss.on("connection", ws => {
 
   ws.on("error", () => {});
 
+  ws.chain = null;
   ws.on("message", raw => {
     let msg;
 
@@ -1846,6 +2187,25 @@ wss.on("connection", ws => {
       return;
     }
 
+    const type = String(msg.type || "");
+    const isAsync = type.startsWith("acc_") || type.startsWith("party_");
+    if (!isAsync && !ws.chain) return handle(msg);
+    const run = (ws.chain || Promise.resolve()).then(async () => {
+      if (type === "acc_game") {
+        await authSocket(ws, msg.token);
+        if (!gameSockets.has(ws.uid)) gameSockets.set(ws.uid, new Set());
+        gameSockets.get(ws.uid).add(ws);
+      } else if (isAsync) await socialMessage(ws, msg);
+      else handle(msg);
+    }).catch(err => {
+      console.log("account error:", err.message);
+      send(ws, { type: "acc_error", message: "تعذر التحقق من الحساب" });
+    }).then(() => { if (ws.chain === run) ws.chain = null; });
+    ws.chain = run;
+  });
+
+  function handle(msg) {
+
     if (msg.type === "profile") {
       ws.playerName = cleanName(msg.name);
       ws.look = msg.look;
@@ -1861,13 +2221,21 @@ wss.on("connection", ws => {
     }
 
     if (msg.type === "join") {
+      if (inParty(ws)) {
+        return send(ws, {
+          type: "error",
+          code: "party_block",
+          message: "لا يمكنك دخول روم مخصص وأنت في مجموعة. يجب إخراج صديقك من اللوبي أولاً."
+        });
+      }
+
       if (ws.brMatch || ws.brQueued) {
         brLeave(ws);
       }
 
       leave(ws);
 
-      ws.playerName = cleanName(msg.name);
+      ws.playerName = cleanName(ws.username || msg.name);
       ws.look = msg.look;
 
       let room;
@@ -1970,13 +2338,17 @@ wss.on("connection", ws => {
 
       ws.look = msg.look || ws.look;
 
+      if (ws.username) ws.playerName = ws.username;
       ws.brMode = brModeOf(msg.mode);
+      if (inParty(ws) && !ws.brMatch) return brPartyJoin(ws);
+      ws.brGroup = null;
       brJoin(ws);
 
       return;
     }
 
     if (msg.type === "br_leave") {
+      cancelGroupOf(ws);
       brLeave(ws);
       return;
     }
@@ -2166,9 +2538,11 @@ wss.on("connection", ws => {
       id: ws.id,
       from: ws.id
     }, ws);
-  });
+  }
 
   ws.on("close", () => {
+    socialClose(ws);
+    if (ws.brGroup) cancelGroupOf(ws);
     brLeave(ws);
     leave(ws);
   });
