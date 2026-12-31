@@ -53,7 +53,7 @@ function zoneKill(match, victim) {
   broadcast(match.players, { type: "br_player_eliminated", victimId: victim.id, killerId: null, victimName: victim.playerName, killerName: "الزون" });
   const alive = [...match.players.values()].filter(p => p.brAlive);
   if (!alive.some(p => !p.isBot)) scheduleBattleRoyaleFinish(match, null);
-  else if (alive.length <= 1) scheduleBattleRoyaleFinish(match, alive[0] || null);
+  else if (brTeamsAlive(alive) <= 1) scheduleBattleRoyaleFinish(match, alive[0] || null);
 }
 function updateZone(match) {
   if (match.phase !== "active") return;
@@ -115,6 +115,7 @@ const info = ws => ({
   id: ws.id,
   name: ws.playerName,
   look: ws.look || null,
+  team: ws.brMatch ? ws.brTeam : undefined,
   isBot: !!ws.isBot,
   alive: ws.brMatch ? !!ws.brAlive : true,
   position: ws.brPosition ? {
@@ -471,13 +472,20 @@ function brTakeCrateItem(ws, msg) {
 let queueTimer = null;
 let queueSeconds = 0;
 
+// أطوار الباتل رويال: سولو / دو / تريو
+const BR_TEAM_SIZE = { solo: 1, duo: 2, trio: 3 };
+const brModeOf = v => (BR_TEAM_SIZE[v] ? v : "solo");
+const brTeamsAlive = list => new Set(list.map(p => p.brTeam)).size;
+const brMates = (a, b) => a.brTeam === b.brTeam;
+
 function brSendQueue() {
   const players = [...brQueue.values()];
 
   for (const ws of players) {
     send(ws, {
       type: "br_queue",
-      players: players.length,
+      players: players.filter(p => p.brMode === ws.brMode).length,
+      mode: ws.brMode,
       maxPlayers: MAX_PLAYERS,
       countdown: queueSeconds,
 
@@ -642,7 +650,7 @@ function makeBRBot(match, index, totalBots = BR_BOT_COUNT) {
 }
 
 function damageBRPlayer(attacker, victim, damage, weapon) {
-  if (!victim || !victim.brAlive) return;
+  if (!victim || !victim.brAlive || brMates(attacker, victim)) return;
 
   let remaining = Math.max(
     1,
@@ -710,6 +718,8 @@ function updateBRBots(match) {
     let best = Infinity;
 
     for (const human of humans) {
+      if (brMates(human, bot)) continue;
+
       const d = distance2D(
         bot.brPosition,
         human.brPosition
@@ -855,6 +865,18 @@ function updateBRBots(match) {
       }
     }
 
+    // بوت في فريقك يمشي وراك
+    const leader = humans.find(h => brMates(h, bot));
+    if (leader && !target) {
+      const lx = leader.brPosition.x - bot.brPosition.x;
+      const lz = leader.brPosition.z - bot.brPosition.z;
+      const ld = Math.hypot(lx, lz);
+      if (ld > 7) {
+        dx = lx / ld; dz = lz / ld; moving = true;
+        bot.brRotation = Math.atan2(-dx, -dz);
+      } else moving = false;
+    }
+
     const outside = distance2D(bot.brPosition, match.zone) > match.zone.r - 6;
     if (outside && !target) {
       const zx = match.zone.x - bot.brPosition.x;
@@ -972,7 +994,7 @@ function updateBRBots(match) {
 }
 
 function startBattleRoyale() {
-  const players = [...brQueue.values()]
+  const everyone = [...brQueue.values()]
     .filter(
       ws => ws.readyState === WebSocket.OPEN
     )
@@ -981,16 +1003,20 @@ function startBattleRoyale() {
   brQueue.clear();
   queueSeconds = 0;
 
-  for (const ws of players) {
+  for (const ws of everyone) {
     ws.brQueued = false;
   }
 
   brSendQueue();
 
-  if (players.length < BR_MIN_PLAYERS) {
-    return;
+  // ماتش منفصل لكل طور
+  for (const mode of Object.keys(BR_TEAM_SIZE)) {
+    const players = everyone.filter(ws => brModeOf(ws.brMode) === mode);
+    if (players.length >= BR_MIN_PLAYERS) startBRMatch(players, mode);
   }
+}
 
+function startBRMatch(players, mode) {
   matchCounter++;
 
   const id =
@@ -1002,6 +1028,7 @@ function startBattleRoyale() {
   const match = {
     id,
     phase: "bus",
+    mode,
     players: new Map(),
     loot: createLoot(),
     createdAt: Date.now(),
@@ -1061,6 +1088,16 @@ function startBattleRoyale() {
     makeBRBot(match, i, botsNeeded);
   }
 
+  [...match.players.values()].forEach((p, i) => {
+    p.brTeam = Math.floor(i / BR_TEAM_SIZE[mode]);
+  });
+  // زميل الفريق يبدأ جنب زميله
+  for (const p of match.players.values()) {
+    if (!p.isBot) continue;
+    const mate = [...match.players.values()].find(q => q !== p && brMates(p, q));
+    if (mate && mate.isBot) p.brPosition = { x: mate.brPosition.x + 3, y: 0, z: mate.brPosition.z + 3 };
+  }
+
   const roster = [...match.players.values()].map(ws => ({
     ...info(ws),
     alive: true,
@@ -1071,6 +1108,8 @@ function startBattleRoyale() {
     send(ws, {
       type: "br_match_found",
       matchId: id,
+      mode,
+      team: ws.brTeam,
       map: BR_MAP,
       mapData,
       worldSeed: match.worldSeed,
@@ -1119,7 +1158,7 @@ function updateBattleRoyale(match) {
     .filter(ws => ws.brAlive);
 
   if (
-    (match.players.size >= 2 && alive.length <= 1) ||
+    (match.players.size >= 2 && brTeamsAlive(alive) <= 1) ||
     (match.players.size === 1 && alive.length === 0)
   ) {
     scheduleBattleRoyaleFinish(
@@ -1184,7 +1223,7 @@ function finishBattleRoyale(match, winner) {
   match.winner = winner ? winner.id : null;
 
   for (const ws of match.players.values()) {
-    const won = winner && winner.id === ws.id;
+    const won = !!winner && brMates(winner, ws);
 
     if (won) {
       ws.brXP += 500;
@@ -1342,7 +1381,8 @@ function brDamage(ws, msg) {
   if (
     !victim ||
     victim === ws ||
-    !victim.brAlive
+    !victim.brAlive ||
+    brMates(ws, victim)
   ) {
     return;
   }
@@ -1629,7 +1669,8 @@ function brEliminate(ws, msg) {
   if (
     !victim ||
     victim === ws ||
-    !victim.brAlive
+    !victim.brAlive ||
+    brMates(ws, victim)
   ) {
     return;
   }
@@ -1667,6 +1708,7 @@ function brEliminate(ws, msg) {
   send(ws, {
     type: "br_kill_confirmed",
     victimId,
+    victimName: victim.playerName,
     kills: ws.brKills,
     streak: ws.brStreak,
     xp: ws.brXP,
@@ -1711,7 +1753,7 @@ function brEliminate(ws, msg) {
   if (humansAlive.length === 0) {
     scheduleBattleRoyaleFinish(match, null);
 
-  } else if (alive.length <= 1) {
+  } else if (brTeamsAlive(alive) <= 1) {
     scheduleBattleRoyaleFinish(
       match,
       alive[0] || null
@@ -1757,7 +1799,7 @@ function brLeave(ws) {
     matches.delete(match.id);
     lootMatches.delete(match.id);
 
-  } else if (alive.length <= 1) {
+  } else if (brTeamsAlive(alive) <= 1) {
     scheduleBattleRoyaleFinish(
       match,
       alive[0] || null
@@ -1928,6 +1970,7 @@ wss.on("connection", ws => {
 
       ws.look = msg.look || ws.look;
 
+      ws.brMode = brModeOf(msg.mode);
       brJoin(ws);
 
       return;
