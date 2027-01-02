@@ -41,7 +41,7 @@ function newZone() {
   return { x: 0, z: 0, r: ZONE_START, dps: 1, next: 0, shrinking: false, t: 0,
     tx: Math.random() * 180 - 90, tz: Math.random() * 180 - 90 };
 }
-function zoneKill(match, victim) {
+function zoneKill(match, victim, by = "الزون") {
   if (!victim.brAlive || match.finishing) return;
   victim.brAlive = false;
   if (victim.brPosition) {
@@ -49,8 +49,9 @@ function zoneKill(match, victim) {
       [victim.brWeapon, ...(victim.brInventory || []), ...(victim.brClientInventory || [])].filter(Boolean),
       victim.id, victim.isBot ? null : victim.brPosition.y);
   }
-  send(victim, { type: "br_eliminated", killer: { name: "الزون" }, killerId: null, weapon: "", weaponName: "الزون", kills: victim.brKills || 0 });
-  broadcast(match.players, { type: "br_player_eliminated", victimId: victim.id, killerId: null, victimName: victim.playerName, killerName: "الزون" });
+  const place = brSetPlace(match, victim);
+  send(victim, { type: "br_eliminated", killer: { name: by }, killerId: null, weapon: "", weaponName: by, kills: victim.brKills || 0, place, teams: match.teamCount });
+  broadcast(match.players, { type: "br_player_eliminated", victimId: victim.id, killerId: null, victimName: victim.playerName, killerName: by });
   const alive = [...match.players.values()].filter(p => p.brAlive);
   if (!alive.some(p => !p.isBot)) scheduleBattleRoyaleFinish(match, null);
   else if (brTeamsAlive(alive) <= 1) scheduleBattleRoyaleFinish(match, alive[0] || null);
@@ -649,6 +650,125 @@ function makeBRBot(match, index, totalBots = BR_BOT_COUNT) {
   return bot;
 }
 
+// ===============================
+// إنعاش، علامات، صندوق الإمداد، ترتيب النهاية
+// ===============================
+const BR_DOWN_HP = 50, BR_BLEED = 2, BR_REVIVE_MS = 4000, BR_REVIVE_DIST = 4, BR_SUPPLY_MS = Number(process.env.BR_SUPPLY_MS) || 45000;
+const brStanding = (match, v) => [...match.players.values()].some(p => p !== v && p.brAlive && !p.brDowned && !p.isBot && brMates(p, v));
+
+// يرجع true لو اللاعب وقع بدل ما يموت
+function brTryDown(match, attacker, victim) {
+  if ((BR_TEAM_SIZE[match.mode] || 1) < 2 || victim.brDowned || victim.brNoDown || !victim.brLanded || !brStanding(match, victim)) return false;
+  victim.brDowned = true;
+  victim.brDownedBy = attacker;
+  victim.brHP = BR_DOWN_HP;
+  victim.brShield = 0;
+  victim.brReviver = null;
+  broadcast(match.players, { type: "br_downed", id: victim.id, name: victim.playerName, hp: victim.brHP });
+  return true;
+}
+function brFinishDowned(match, victim) {
+  const by = victim.brDownedBy;
+  victim.brDowned = false;
+  victim.brNoDown = true;
+  if (by && by.brAlive && by.brMatch === match) brEliminate(by, { victimId: victim.id, weapon: by.brWeapon || "AR" });
+  else zoneKill(match, victim, "النزيف");
+}
+function brRevive(ws, msg) {
+  const match = ws.brMatch;
+  if (!match || match.finishing || !ws.brAlive || ws.brDowned) return;
+  const target = match.players.get(String(msg.targetId || ""));
+  if (!target || target === ws || !target.brDowned || !target.brAlive || !brMates(ws, target)) return;
+  if (target.brReviver || !ws.brPosition || !target.brPosition || distance2D(ws.brPosition, target.brPosition) > BR_REVIVE_DIST) return;
+  target.brReviver = ws;
+  for (const p of [ws, target]) send(p, { type: "br_reviving", targetId: target.id, by: ws.id, ms: BR_REVIVE_MS });
+  setTimeout(() => {
+    if (target.brReviver !== ws || target.brMatch !== match) return;
+    target.brReviver = null;
+    const ok = !match.finishing && target.brAlive && target.brDowned && ws.brMatch === match && ws.brAlive && !ws.brDowned &&
+      distance2D(ws.brPosition, target.brPosition) <= BR_REVIVE_DIST + 0.5;
+    if (!ok) { for (const p of [ws, target]) send(p, { type: "br_revive_cancel" }); return; }
+    target.brDowned = false;
+    target.brHP = 35;
+    broadcast(match.players, { type: "br_revived", id: target.id, hp: target.brHP, by: ws.playerName });
+  }, BR_REVIVE_MS);
+}
+function brTeamTick(match) {
+  for (const v of [...match.players.values()]) {
+    if (match.finishing) return;
+    if (!v.brAlive || !v.brDowned) continue;
+    if (!brStanding(match, v)) { brFinishDowned(match, v); continue; }
+    if (v.brReviver) continue;
+    v.brHP -= BR_BLEED;
+    if (v.brHP <= 0) brFinishDowned(match, v);
+    else send(v, { type: "br_bleed", hp: v.brHP });
+  }
+}
+function brSetPlace(match, victim) {
+  const alive = [...match.players.values()].filter(p => p.brAlive);
+  victim.brPlace = brTeamsAlive(alive) + (alive.some(p => brMates(p, victim)) ? 0 : 1);
+  victim.brDowned = false;
+  return victim.brPlace;
+}
+function brSupply(match) {
+  if (match.supply || Date.now() - match.createdAt < BR_SUPPLY_MS) return;
+  const z = match.zone;
+  let x = 0, y = 0;
+  for (let i = 0; i < 30; i++) {
+    const a = Math.random() * Math.PI * 2, d = Math.random() * Math.min(z.r * 0.6, 110);
+    x = Math.max(-200, Math.min(200, z.x + Math.cos(a) * d));
+    y = Math.max(-200, Math.min(200, z.z + Math.sin(a) * d));
+    if (!inHouse(x, y)) break;
+  }
+  match.supply = { x, z: y };
+  ["SNIPER", "bigshield", "medkit"].forEach((item, i) => spawnDroppedLoot(match, x + (i - 1) * 1.4, y, item));
+  broadcast(match.players, { type: "br_supply", x, z: y });
+}
+// دم العربيات وتفجيرها (لكل ماتش أو غرفة)
+const CAR_HP = 600, CAR_RESPAWN_MS = 45000;
+function carHit(ws, msg) {
+  const match = ws.brMatch && ws.brAlive && !ws.brDowned ? ws.brMatch : null;
+  const scope = match || (!ws.brMatch && ws.room);
+  const i = Number(msg.i), now = Date.now();
+  if (!scope || !Number.isInteger(i) || i < 0 || i > 60 || now - (ws.lastCarHit || 0) < 60) return;
+  ws.lastCarHit = now;
+  scope.carHp = scope.carHp || new Map();
+  const old = scope.carHp.has(i) ? scope.carHp.get(i) : CAR_HP;
+  if (old <= 0) return;
+  const hp = old - Math.max(1, Math.min(60, Number(msg.dmg) || 10));
+  scope.carHp.set(i, hp);
+  broadcast(scope.players, { type: "car_state", i, hp: Math.max(0, hp), by: ws.id });
+  if (hp > 0) return;
+  if (match) {
+    const at = { x: Number(msg.x), z: Number(msg.z) };
+    if (!Number.isFinite(at.x) || !Number.isFinite(at.z)) return;
+    for (const p of [...match.players.values()]) {
+      if (p === ws || !p.brAlive || !p.brPosition) continue;
+      const d = distance2D(p.brPosition, at);
+      for (let n = d < 4 ? 4 : d < 7 ? 1 : 0; n > 0 && p.brAlive && !p.brDowned; n--) damageBRPlayer(ws, p, 35, "CAR");
+    }
+  } else {
+    setTimeout(() => { scope.carHp.delete(i); broadcast(scope.players, { type: "car_state", i, reset: true }); }, CAR_RESPAWN_MS);
+  }
+}
+function carSync(ws) {
+  const scope = ws.room;
+  if (!scope || !scope.carHp) return;
+  for (const [i, hp] of scope.carHp) send(ws, { type: "car_state", i, hp: Math.max(0, hp), sync: true });
+}
+// علامة "تعالى هنا" / "في عدو"
+function quickPing(ws, msg) {
+  const x = Number(msg.x), y = Number(msg.y), z = Number(msg.z), now = Date.now();
+  if (![x, y, z].every(Number.isFinite) || now - (ws.lastPing || 0) < 1200) return;
+  const kind = msg.kind === "enemy" ? "enemy" : "come";
+  let targets = [];
+  if (ws.brMatch && ws.brAlive) targets = [...ws.brMatch.players.values()].filter(p => p === ws || (!p.isBot && brMates(ws, p)));
+  else if (ws.room) targets = [...ws.room.players.values()];
+  if (!targets.length) return;
+  ws.lastPing = now;
+  for (const p of targets) send(p, { type: "quick_ping", kind, x, y, z, from: ws.id, name: ws.playerName });
+}
+
 function damageBRPlayer(attacker, victim, damage, weapon) {
   if (!victim || !victim.brAlive || brMates(attacker, victim)) return;
 
@@ -770,6 +890,7 @@ function updateBRBots(match) {
       }
     }
 
+    if (bot.brDowned) continue;
     if (now < bot.botThinkAt) continue;
 
     bot.botThinkAt =
@@ -1053,6 +1174,10 @@ function startBRMatch(players, mode) {
     ws.brAlive = true;
     ws.brLanded = false;
     ws.brJumped = false;
+    ws.brDowned = false;
+    ws.brNoDown = false;
+    ws.brReviver = null;
+    ws.brPlace = 0;
 
     ws.brHP = 100;
     ws.brShield = 0;
@@ -1090,6 +1215,7 @@ function startBRMatch(players, mode) {
 
   assignTeams([...match.players.values()], BR_TEAM_SIZE[mode]);
   for (const p of match.players.values()) p.brGroup = null;
+  match.teamCount = brTeamsAlive([...match.players.values()]);
   // زميل الفريق يبدأ جنب زميله
   for (const p of match.players.values()) {
     if (!p.isBot) continue;
@@ -1152,6 +1278,9 @@ function updateBattleRoyale(match) {
 
   updateZone(match);
   if (match.finishing) return;
+  brTeamTick(match);
+  if (match.finishing) return;
+  brSupply(match);
 
   const alive = [...match.players.values()]
     .filter(ws => ws.brAlive);
@@ -1237,6 +1366,8 @@ function finishBattleRoyale(match, winner) {
         : null,
 
       won: !!won,
+      place: won ? 1 : (ws.brPlace || 2),
+      teams: match.teamCount,
       kills: ws.brKills || 0,
       streak: ws.brStreak || 0,
       xp: ws.brXP || 0
@@ -1368,6 +1499,7 @@ function brDamage(ws, msg) {
     !match ||
     match.finishing ||
     !ws.brAlive ||
+    ws.brDowned ||
     !ws.brLanded
   ) {
     return;
@@ -1512,6 +1644,7 @@ function brPickup(ws, msg) {
   const match = ws.brMatch;
 
   if (
+    ws.brDowned ||
     !match ||
     !ws.brAlive ||
     !ws.brLanded ||
@@ -1674,6 +1807,8 @@ function brEliminate(ws, msg) {
     return;
   }
 
+  if (brTryDown(match, ws, victim)) return;
+
   victim.brAlive = false;
   victim.brStreak = 0;
 
@@ -1725,7 +1860,9 @@ function brEliminate(ws, msg) {
       msg.weapon || ws.brWeapon || "unknown"
     ).slice(0, 48),
     headshot: !!msg.headshot,
-    kills: victim.brKills || 0
+    kills: victim.brKills || 0,
+    place: brSetPlace(match, victim),
+    teams: match.teamCount
   });
 
   broadcast(match.players, {
@@ -2355,6 +2492,26 @@ wss.on("connection", ws => {
 
     if (msg.type === "br_jump") {
       brJump(ws);
+      return;
+    }
+
+    if (msg.type === "car_hit") {
+      carHit(ws, msg);
+      return;
+    }
+
+    if (msg.type === "car_sync") {
+      carSync(ws);
+      return;
+    }
+
+    if (msg.type === "br_revive") {
+      brRevive(ws, msg);
+      return;
+    }
+
+    if (msg.type === "quick_ping") {
+      quickPing(ws, msg);
       return;
     }
 
